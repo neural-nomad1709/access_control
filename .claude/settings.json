@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls -la \"/path/to/access_control\" 2>&1 | head -50)",
+      "Read(//path/to/access_control/**)",
+      "Bash(diff -rq --exclude='.venv' --exclude='.pytest_cache' --exclude='.git' --exclude='__pycache__' \"/path/to/access_control\" \"/c/AILab/projects/access_control\" 2>&1)",
+      "Bash(mkdir -p \"/path/to/access_control/.claude\")",
+      "Bash(cp \"/c/AILab/projects/access_control/.claude/settings.json\" \"/path/to/access_control/.claude/settings.json\")"
+    ]
+  }
+}
