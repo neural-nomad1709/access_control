@@ -17,7 +17,7 @@
 #   destructive  marks a step that changes state irreversibly (implies gating)
 #
 # Exit codes are resolved for you: a native tool's $LASTEXITCODE, or 1 if the
-# script threw. See docs/implementation.md for how that works.
+# # script threw. See docs/implementation/README.md for how that works.
 # ---------------------------------------------------------------------------
 # install --xxxx
   # 

@@ -1,4 +1,4 @@
-"""F-08: a brief's ``postcheck:`` block must actually run.
+"""A brief's ``postcheck:`` block must actually run.
 
 ``postcheck`` has the same shape as ``preflight`` and is verified by the same
 daemon handler; historically it was parsed, shown by ``ac brief show --json``,

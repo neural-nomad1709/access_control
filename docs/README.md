@@ -3,11 +3,10 @@
 The documentation is in two parts:
 
 1. **The standalone product** — everything in this map except
-   `integration/`. No AgentLighthouse is needed, and every command is a
-   standalone one (`uv sync --extra dev`, `uv run ac …`, `uv run pytest`).
-2. **Integrated with AgentLighthouse** —
-   [integration/README.md](integration/README.md). Its own commands, the MCP
-   proxy, current state, plan and history.
+   [INTEGRATION.md](INTEGRATION.md). No AgentLighthouse is needed, and every command
+   is a standalone one (`uv sync --extra dev`, `uv run ac …`, `uv run pytest`).
+2. **Integrated with AgentLighthouse** — [INTEGRATION.md](INTEGRATION.md). Its own
+   commands, the MCP proxy, one SIEM stream and the current limits.
 
 Start with the row that matches what you are trying to do.
 
@@ -18,16 +17,17 @@ Start with the row that matches what you are trying to do.
 | **Use it for the first time** | [guides/runbook.md](guides/runbook.md#part-1--running-it-step-by-step) |
 | **Fix something that is broken right now** | [guides/runbook.md](guides/runbook.md#part-2--troubleshooting-by-symptom) |
 | **Decide whether this is the right tool at all** | [guides/features.md](guides/features.md#when-to-use-something-else) |
+| **Know which scenarios it suits in production** | [OPERATIONS.md](OPERATIONS.md#35-which-scenarios-it-suits) |
 | **Know what every setting does** | [CONFIGURATION.md](CONFIGURATION.md) |
-| **Add a host, or write an operation** | [guides/operations-guide.md](guides/operations-guide.md) |
-| **Tell the agent what to do tonight** | [guides/instructions-guide.md](guides/instructions-guide.md) |
+| **Add a host, or write an operation** | [guides/authoring-guide.md](guides/authoring-guide.md#part-1--hosts-and-operations) |
+| **Tell the agent what to do tonight** | [guides/authoring-guide.md](guides/authoring-guide.md#part-2--task-briefs-and-campaigns) |
 | **Run it in production, monitor it, upgrade it** | [OPERATIONS.md](OPERATIONS.md) |
 | **Review the security posture** | [SECURITY.md](SECURITY.md) |
 | **Deploy Claude against production safely** | [CLAUDE_PRODUCTION_GUARDRAILS.md](CLAUDE_PRODUCTION_GUARDRAILS.md) |
+| **See what an agent may do, and turn it on or off** | [ACCESS_LEVELS.md](ACCESS_LEVELS.md) |
 | **Understand how it is built** | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | **Change the code** | [implementation/README.md](implementation/README.md) |
-| **Know what is fixed, what is open, and what blocks production** | [../BugFixNchange.md](../BugFixNchange.md), [production-readiness.md](production-readiness.md) |
-| **Run it integrated with AgentLighthouse** | [integration/README.md](integration/README.md) |
+| **Run it integrated with AgentLighthouse** | [INTEGRATION.md](INTEGRATION.md) |
 
 ---
 
@@ -38,8 +38,8 @@ Start with the row that matches what you are trying to do.
 1. [../README.md](../README.md) — what the tool is and why it works this way
 2. [INSTALLATION.md](INSTALLATION.md) — prerequisites through `ac doctor`
 3. [guides/runbook.md](guides/runbook.md) — Part 1 walks the whole loop
-4. [guides/instructions-guide.md](guides/instructions-guide.md) — writing a task
-   brief
+4. [guides/authoring-guide.md](guides/authoring-guide.md#part-2--task-briefs-and-campaigns) —
+   writing a task brief
 
 ### Developer
 
@@ -56,8 +56,8 @@ Start with the row that matches what you are trying to do.
 ### Administrator / operator
 
 1. [CONFIGURATION.md](CONFIGURATION.md) — every setting, default and env var
-2. [guides/operations-guide.md](guides/operations-guide.md) — adding hosts and
-   operations
+2. [guides/authoring-guide.md](guides/authoring-guide.md#part-1--hosts-and-operations) —
+   adding hosts and operations
 3. [OPERATIONS.md](OPERATIONS.md) — production use, monitoring, backup, upgrades
 4. [guides/runbook.md](guides/runbook.md#part-2--troubleshooting-by-symptom) —
    troubleshooting
@@ -72,8 +72,8 @@ Start with the row that matches what you are trying to do.
    recorded
 4. [CLAUDE_PRODUCTION_GUARDRAILS.md](CLAUDE_PRODUCTION_GUARDRAILS.md) — agent
    deployment controls, marked BUILT / CONFIG / GAP
-5. [production-readiness.md](production-readiness.md) — the assessment, with
-   risks and limitations
+5. [ACCESS_LEVELS.md](ACCESS_LEVELS.md) — what an agent may do, and what these
+   controls do not stop
 
 ---
 
@@ -88,11 +88,11 @@ docs/
   OPERATIONS.md                    dev, production, monitoring, backup, upgrades
   SECURITY.md                      threat model, controls, hardening, IR
   CLAUDE_PRODUCTION_GUARDRAILS.md  deploying an agent against production
-  production-readiness.md          readiness assessment, risks, assumptions, limits
+  ACCESS_LEVELS.md                 what an agent may do, and how to change it
+  INTEGRATION.md                   running it with AgentLighthouse
   guides/
     runbook.md                     step-by-step, then troubleshooting by symptom
-    operations-guide.md            adding a host, writing an operation
-    instructions-guide.md          task briefs, campaigns, rules for the agent
+    authoring-guide.md             hosts and operations, then briefs and campaigns
     features.md                    every feature, and how it compares
     testing.md                     test strategy, the two end-to-end loops
   implementation/
@@ -100,11 +100,6 @@ docs/
     cli-reference.md               every command, flag and exit code
     audit-events.md                every audit record and its fields
     session-protocol.md            the loopback wire protocol
-  integration/                     PART 2: integrated with AgentLighthouse
-    README.md                      start here: commands, state, plan
-    mcp-proxy-config.md            ac mcp behind the AgentLighthouse proxy
-    siem-combined-stream.md        one SIEM stream for both audit trails
-    history.md                     how the integration was built (phases, decisions)
 ```
 
 Outside `docs/`:
@@ -112,7 +107,6 @@ Outside `docs/`:
 | File | Purpose |
 |---|---|
 | [../README.md](../README.md) | Project overview and quick start |
-| [../BugFixNchange.md](../BugFixNchange.md) | Release notes, everything fixed, and everything still open |
 | [../config/inventory.example.yaml](../config/inventory.example.yaml) | Annotated inventory template |
 | [../config/operations.yaml](../config/operations.yaml) | The shipped operation catalogue |
 | [../config/briefs/TEMPLATE.yaml](../config/briefs/TEMPLATE.yaml) | Annotated task-brief template |

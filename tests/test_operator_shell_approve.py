@@ -90,7 +90,7 @@ class TestApproveVerb:
         assert "governance" in err.getvalue().lower()
 
     def test_an_agent_driven_shell_cannot_resolve_approvals(self) -> None:
-        """R-01 through the side door: an agent holding the prompt on its own
+        """An approval by the wrong hand: an agent holding the prompt on its own
         session must not resolve the request its own gated run filed. The
         prompt is agent-held when `ac connect` was started inside a harness."""
         gk = ApprovableGatekeeper()

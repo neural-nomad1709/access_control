@@ -1,4 +1,4 @@
-"""F-12: every canonical action the code emits is listed in ``audit.ACTIONS``.
+"""Every canonical action the code emits is listed in ``audit.ACTIONS``.
 
 A SIEM filter built from ``ACTIONS`` silently misses any name that is emitted
 but not listed, so the list is checked against the source rather than trusted.

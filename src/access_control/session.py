@@ -1,9 +1,8 @@
 """A live, authenticated path to one host.
 
 Building the chain is expensive -- every hop prompts the operator for a password
--- so a session is built once and held open for the whole task.  PLAN.md is
-explicit that "the active window/session should live until task finishes and
-status must be shared with user prior session disconnection", which is what
+-- so a session is built once and held open for the whole task, and
+the operator is given its status before it disconnects, which is what
 :meth:`Session.close` does.
 
 What a session owns, in order:
@@ -19,22 +18,44 @@ Everything is torn down in reverse on close, and credentials are wiped.
 from __future__ import annotations
 
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from .audit import AuditLog, default_agent_id, new_session_id
 from .gatekeeper import Gatekeeper
 from .config import Catalog, Host, Inventory, Node
 from .credentials import CredentialStore
-from .errors import ChannelUnavailable, ConnectionFailed, SessionError
+from .errors import AccessControlError, ConnectionFailed, SessionError
 from .redact import clear as clear_secrets
-from .route import CHANNEL_NESTED_WINRM, CHANNEL_SSH, CHANNEL_WINRM, Route, plan_route
+from .route import (
+    CHANNEL_NESTED_WINRM,
+    CHANNEL_SSH,
+    CHANNEL_WINRM,
+    Route,
+    plan_hop_route,
+    plan_route,
+)
 from .transport.base import ExecResult
 from .transport.ssh import SSHHop, connect_chain, connect_hop
 from .transport.tunnel import LocalTunnel
 from .transport.winrm import NestedWinRMChannel, WinRMChannel
 
 DEFAULT_IDLE_TIMEOUT_S = 30 * 60
+
+
+def copy_ends(action: str, node_id: str, local_path: str, remote_path: str) -> dict[str, str]:
+    """How the audit trail describes a copy between this machine and ``node_id``."""
+    here, there = ("local", local_path), (node_id, remote_path)
+    source, target = (here, there) if action == "FILE_UPLOAD" else (there, here)
+    return {
+        "source": source[0],
+        "target": target[0],
+        "detail": f"{source[1]} -> {target[1]}",
+        "local": local_path,
+        "remote": remote_path,
+    }
 
 
 def _windows_label(node: Node, role: str) -> str:
@@ -77,11 +98,11 @@ class Session:
     allowed_operations: tuple[str, ...] = ()
     #: A session restricted by ``allowed_operations`` refuses ad-hoc commands
     #: (``ac exec`` / ``run_command``) unless the operator also allowed them
-    #: with ``--allow-exec`` (F-02). Has no effect on an unrestricted session.
+    #: with ``--allow-exec``. Has no effect on an unrestricted session.
     allow_exec: bool = False
     idle_timeout_s: int = DEFAULT_IDLE_TIMEOUT_S
     #: Absolute ceiling on the session's life, measured from connect and never
-    #: refreshed by activity (F-04). Bounds a continuously-driven session that
+    #: refreshed by activity. Bounds a continuously-driven session that
     #: the idle timer alone would keep open forever. 0 = no ceiling (default).
     max_lifetime_s: int = 0
     #: When the last leg fails but the bastion chain stood up, hold the session
@@ -89,9 +110,16 @@ class Session:
     #: The passwords are already typed; throwing them away to make the operator
     #: retype them is the wrong answer to "the target refused".
     fallback_to_hop: bool = True
+    #: The session exists to carry a port forward and nothing else: it
+    #: authenticates the SSH hops before the target and stops there. The target
+    #: is never contacted, so its automation channel may be off and its password
+    #: is not asked for, and no command can run.
+    tunnel_only: bool = False
 
     def __post_init__(self) -> None:
-        self.route: Route = plan_route(self.inventory, self.host_id)
+        # A tunnel may lead to a hop as well as to a host.
+        plan = plan_hop_route if self.tunnel_only else plan_route
+        self.route: Route = plan(self.inventory, self.host_id)
         self.host: Host = self.route.host
         if self.audit is None:
             self.audit = AuditLog(
@@ -104,13 +132,14 @@ class Session:
         self.connected_at: float | None = None
         #: When the session FIRST came up. Unlike ``connected_at`` (which a
         #: target retry or a fall-back to a hop resets), this is set once and
-        #: never moved, so the absolute lifetime ceiling (F-04) cannot be
+        #: never moved, so the absolute lifetime ceiling cannot be
         #: refreshed by reconnecting a flaky leg.
         self.established_at: float | None = None
         self.last_used: float = time.time()
         self.closed = False
         self._close_reason: str | None = None
-        #: Why the target leg failed, when the session fell back to a hop.
+        #: Why the session is held at a hop: the target leg failed, or only a
+        #: tunnel was asked for.
         self.degraded_reason: str | None = None
         #: The machine commands actually reach.  ``None`` means the target.
         self.active_node: Node | None = None
@@ -129,14 +158,19 @@ class Session:
             hops=self.route.hop_labels(),
             allowed_operations=list(self.allowed_operations),
             exec_permitted=self.exec_permitted,
+            tunnel_only=self.tunnel_only,
         )
 
         # Stage 1: the bastion chain.  Nothing to fall back to if this fails --
         # there is no authenticated machine to hold the session at.
         try:
-            ssh_legs = self.route.ssh_legs
-            if self.route.channel == CHANNEL_SSH:
-                ssh_legs = ssh_legs[:-1]  # the target itself is connected below
+            # The target itself is connected below.
+            ssh_legs = [leg for leg in self.route.ssh_legs if leg.id != self.host_id]
+            if self.tunnel_only and not ssh_legs:
+                raise SessionError(
+                    f"{self.host_id}: no SSH hop to anchor a tunnel at "
+                    f"(route: {self.route.describe()})"
+                )
             if ssh_legs:
                 self.ssh_hops = connect_chain(
                     [leg.node for leg in ssh_legs],
@@ -148,6 +182,10 @@ class Session:
             self.audit.error(f"connect failed: {exc}", host_id=self.host_id)
             self.close(status="connect-failed", wipe_credentials=True)
             raise
+
+        if self.tunnel_only:
+            self._hold_at_hop(f"only a tunnel was asked for; '{self.host_id}' was not contacted")
+            return self
 
         # Stage 2: the target.  If this fails and a hop is standing, keep it.
         try:
@@ -180,6 +218,22 @@ class Session:
             return self._connect_nested(jump)
         raise SessionError(f"unsupported channel '{self.route.channel}'")
 
+    def _hold_at_hop(self, reason: str) -> None:
+        """Make the last hop that authenticated the machine this session is on."""
+        # A nested-WinRM route that got as far as the jump server holds there
+        # rather than dropping all the way back to the bastion: the jump is the
+        # machine one leg from the target, and it is already authenticated.
+        if self.winrm is not None:
+            self.active_node, self.channel = self.route.windows_hops[0], self.winrm
+        else:
+            hop = self.ssh_hops[-1]
+            self.active_node, self.channel = hop.node, hop
+
+        self.degraded_reason = reason
+        self.connected_at = time.time()
+        self.established_at = self.established_at or self.connected_at
+        self.touch()
+
     def _degrade_to_hop(self, exc: BaseException) -> None:
         """Hold the session open at the last hop that did authenticate.
 
@@ -189,31 +243,13 @@ class Session:
         *bastion*, so :meth:`exec` refuses them unless the caller says it knows
         that, and no catalog operation is offered at all.
         """
-        # A nested-WinRM route that got as far as the jump server holds there
-        # rather than dropping all the way back to the bastion: the jump is the
-        # machine one leg from the target, and it is already authenticated.
-        if self.winrm is not None:
-            hop_id, hop_node, channel = (
-                self.winrm.node_id,
-                self.route.windows_hops[0],
-                self.winrm,
-            )
-        else:
-            hop = self.ssh_hops[-1]
-            hop_id, hop_node, channel = hop.node_id, hop.node, hop
-
-        self.degraded_reason = str(exc)
-        self.active_node = hop_node
-        self.channel = channel
-        self.connected_at = time.time()
-        self.established_at = self.established_at or self.connected_at
-        self.touch()
+        self._hold_at_hop(str(exc))
         assert self.audit is not None
         self.audit.error(f"target leg failed: {exc}", host_id=self.host_id)
         self.audit.emit(
             "session.degraded",
             host_id=self.host_id,
-            held_at=hop_id,
+            held_at=self.current_node.id,
             reason=str(exc),
             note="the bastion chain is up; the target leg is not",
         )
@@ -527,6 +563,27 @@ class Session:
                     f"    uv run ac connect {self.host_id}"
                 )
 
+    def _refuse_if_held(self, allow_degraded: bool) -> None:
+        """Refuse work aimed at the target while the session is on a hop.
+
+        ``allow_degraded`` is the caller saying it means the hop. A tunnel-only
+        session is refused even so: it was opened to carry a forward and nothing
+        else.
+        """
+        if self.tunnel_only:
+            raise SessionError(
+                f"this session only carries a tunnel through '{self.current_node.id}'; "
+                f"'{self.host_id}' was not contacted, so no command or file copy can reach it."
+            )
+        if self.degraded and not allow_degraded:
+            raise SessionError(
+                f"this session is held at '{self.current_node.id}' because the leg to "
+                f"'{self.host_id}' failed:\n    {self.degraded_reason}\n"
+                f"Commands and file copies here would act on the hop, not on {self.host_id}. "
+                f"Use the prompt in the `ac connect` window to work on the hop, or fix the "
+                f"far end and run :retry there."
+            )
+
     def exec(
         self,
         command: str,
@@ -543,14 +600,7 @@ class Session:
         failure this tool exists to prevent.
         """
         self.require_active()
-        if self.degraded and not allow_degraded:
-            raise SessionError(
-                f"this session is held at '{self.current_node.id}' because the leg to "
-                f"'{self.host_id}' failed:\n    {self.degraded_reason}\n"
-                f"Commands here would run on the hop, not on {self.host_id}. Use the "
-                f"prompt in the `ac connect` window to work on the hop, or fix the far "
-                f"end and run :retry there."
-            )
+        self._refuse_if_held(allow_degraded)
         self.touch()
         effective_shell = shell or self.default_shell
         result = self.channel.exec(command, shell=effective_shell, timeout_s=timeout_s)
@@ -561,21 +611,52 @@ class Session:
     def default_shell(self) -> str:
         return "powershell" if self.current_node.is_windows else "bash"
 
-    def upload(self, local_path: str, remote_path: str) -> None:
+    def upload(
+        self, local_path: str, remote_path: str, *, allow_degraded: bool = False
+    ) -> None:
+        """Copy a file from this machine.  Held at a hop, refused as in :meth:`exec`."""
         self.require_active()
-        self.touch()
-        uploader = getattr(self.channel, "upload", None)
-        if uploader is None:
-            raise ChannelUnavailable(f"{self.host_id}: this channel cannot upload files")
-        uploader(local_path, remote_path)
+        self._refuse_if_held(allow_degraded)
+        self._copy("FILE_UPLOAD", local_path, remote_path)
 
-    def fetch(self, remote_path: str, local_path: str) -> None:
+    def fetch(
+        self, remote_path: str, local_path: str, *, allow_degraded: bool = False
+    ) -> None:
+        """Copy a file to this machine.  Held at a hop, refused as in :meth:`exec`."""
         self.require_active()
+        self._refuse_if_held(allow_degraded)
+        self._copy("FILE_DOWNLOAD", local_path, remote_path)
+
+    def _copy(self, action: str, local_path: str, remote_path: str) -> None:
+        """Move one file and record the machine it went to or came from."""
+        assert self.audit is not None
         self.touch()
-        fetcher = getattr(self.channel, "fetch", None)
-        if fetcher is None:
-            raise ChannelUnavailable(f"{self.host_id}: this channel cannot fetch files")
-        fetcher(remote_path, local_path)
+        # Read once: a `:retry` at the prompt can move the session to the target
+        # while a copy is still running on the hop.
+        node, channel = self.current_node, self.channel
+        ends = copy_ends(action, node.id, local_path, remote_path)
+        record = partial(self.audit.action, action, degraded=self.degraded, **ends)
+        try:
+            if action == "FILE_UPLOAD":
+                channel.upload(local_path, remote_path)
+            else:
+                channel.fetch(remote_path, local_path)
+        except KeyboardInterrupt:
+            # Whatever happens to the record, the caller must see the Ctrl-C.
+            with suppress(Exception):
+                record(result="FAILURE", reason="cancelled with Ctrl-C")
+            raise
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+            record(result="FAILURE", reason=reason)
+            if isinstance(exc, AccessControlError):
+                raise
+            raise AccessControlError(
+                f"copy failed on '{node.id}' ({ends['detail']}): {reason}"
+            ) from exc
+        # Outside the try: failing to record a copy that worked is not a failed copy.
+        record()
+        self.touch()
 
     def open_tunnel(
         self, dest_host: str, dest_port: int, purpose: str = "", local_port: int = 0

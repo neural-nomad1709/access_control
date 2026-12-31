@@ -338,9 +338,9 @@ whatever the client claims.
 
 | Mode | How to get it | What the agent can do |
 |---|---|---|
-| **Fully read-only** | `ac connect <host> --ops windows-health,collect-diagnostics` | Health snapshots, diagnostics, `ac logs`, `ac status`, `ac timeline` |
-| **Read + gated write** | `--ops` including a destructive operation, agent must pass `--confirm` | Everything above, plus the named change with approval |
-| **Investigate only** | Read-only `--ops` plus `--allow-exec` | Everything in "Fully read-only", plus `ac exec` for `ALLOWED`-class commands. The deny-list still gates anything state-changing |
+| **Fully read-only** | `ac connect <host> --ops windows-health` (operations that take no parameters: see [ACCESS_LEVELS.md](ACCESS_LEVELS.md#3-control-b-what-the-session-allows)) | Health snapshots, `ac logs`, `ac status`, `ac timeline` |
+| **Read + gated write** | `--ops` including a gated operation | Everything above, plus the named change once the operator types `:approve <id>` |
+| **Investigate only** | Read-only `--ops` plus `--allow-exec` | Everything in "Fully read-only", plus `ac exec` for `ALLOWED`-class commands. **Not read-only:** a write that no `safety.py` pattern names runs without `:approve` |
 | **No session** | Do not connect | `--dry-run` and `preview` still work; nothing touches a server |
 
 A session opened with `--ops` refuses `ac exec` (and the `run_command` tool
@@ -410,14 +410,14 @@ Safe for an agent to perform unsupervised **within a scoped session**:
   command. The tool enforces this: the request is held until the operator
   types `:approve <id>`. **[BUILT]**
 - `ac brief run` and `ac campaign run` (each gated step is held the same way).
-- `ac upload` / `ac download` (moving files into or out of production).
 - `ac reload` during a change window (it changes what the live session permits).
-- `ac rdp --stage-credentials`.
 
 ### 6.3 Prohibited — the agent must never do these
 
 - Ask for, accept, echo, or store a password, key, or passphrase, in any form.
-- Run `ac connect` on the operator's behalf, or attempt to answer a credential
+- Copy files with `ac upload` or `ac download`. Moving files into or out of a
+  server is the operator's job; to read a log, use `ac logs`.
+- Run `ac connect`, `ac shell`, `ac rdp`, `ac tunnel` or `ac mcp`, or attempt to answer a credential
   prompt.
 - Set or suggest `AC_ALLOW_ENV_CREDENTIALS`.
 - Set or suggest `AC_HOST_KEY_POLICY=accept-new` to work around a mismatch, or
@@ -601,27 +601,233 @@ If a tool reports "no live session", ask the OPERATOR to run
       "Bash(uv run ac campaign validate*)"
     ],
     "ask": [
+      "Edit(.claude/settings.json)",
+      "Bash(ac run*)",
       "Bash(uv run ac run*)",
+      "Bash(uv run * ac run*)",
+      "Bash(*Scripts*ac run*)",
+      "Bash(*ac.exe run*)",
+      "Bash(*ac.exe\" run*)",
+      "Bash(*ac.exe' run*)",
+      "Bash(*ac\" run*)",
+      "Bash(*ac' run*)",
+      "PowerShell(uv run ac run*)",
+      "PowerShell(uv run * ac run*)",
+      "PowerShell(*Scripts*ac run*)",
+      "PowerShell(*ac.exe run*)",
+      "PowerShell(*ac.exe\" run*)",
+      "PowerShell(*ac.exe' run*)",
+      "PowerShell(*ac\" run*)",
+      "PowerShell(*ac' run*)",
+      "Bash(ac exec*)",
       "Bash(uv run ac exec*)",
+      "Bash(uv run * ac exec*)",
+      "Bash(*Scripts*ac exec*)",
+      "Bash(*ac.exe exec*)",
+      "Bash(*ac.exe\" exec*)",
+      "Bash(*ac.exe' exec*)",
+      "Bash(*ac\" exec*)",
+      "Bash(*ac' exec*)",
+      "PowerShell(uv run ac exec*)",
+      "PowerShell(uv run * ac exec*)",
+      "PowerShell(*Scripts*ac exec*)",
+      "PowerShell(*ac.exe exec*)",
+      "PowerShell(*ac.exe\" exec*)",
+      "PowerShell(*ac.exe' exec*)",
+      "PowerShell(*ac\" exec*)",
+      "PowerShell(*ac' exec*)",
+      "Bash(ac brief run*)",
       "Bash(uv run ac brief run*)",
+      "Bash(uv run * ac brief run*)",
+      "Bash(*Scripts*ac brief run*)",
+      "Bash(*ac.exe brief run*)",
+      "Bash(*ac.exe\" brief run*)",
+      "Bash(*ac.exe' brief run*)",
+      "Bash(*ac\" brief run*)",
+      "Bash(*ac' brief run*)",
+      "PowerShell(uv run ac brief run*)",
+      "PowerShell(uv run * ac brief run*)",
+      "PowerShell(*Scripts*ac brief run*)",
+      "PowerShell(*ac.exe brief run*)",
+      "PowerShell(*ac.exe\" brief run*)",
+      "PowerShell(*ac.exe' brief run*)",
+      "PowerShell(*ac\" brief run*)",
+      "PowerShell(*ac' brief run*)",
+      "Bash(ac campaign run*)",
       "Bash(uv run ac campaign run*)",
-      "Bash(uv run ac upload*)",
-      "Bash(uv run ac download*)",
-      "Bash(uv run ac reload*)"
+      "Bash(uv run * ac campaign run*)",
+      "Bash(*Scripts*ac campaign run*)",
+      "Bash(*ac.exe campaign run*)",
+      "Bash(*ac.exe\" campaign run*)",
+      "Bash(*ac.exe' campaign run*)",
+      "Bash(*ac\" campaign run*)",
+      "Bash(*ac' campaign run*)",
+      "PowerShell(uv run ac campaign run*)",
+      "PowerShell(uv run * ac campaign run*)",
+      "PowerShell(*Scripts*ac campaign run*)",
+      "PowerShell(*ac.exe campaign run*)",
+      "PowerShell(*ac.exe\" campaign run*)",
+      "PowerShell(*ac.exe' campaign run*)",
+      "PowerShell(*ac\" campaign run*)",
+      "PowerShell(*ac' campaign run*)",
+      "Bash(ac reload*)",
+      "Bash(uv run ac reload*)",
+      "Bash(uv run * ac reload*)",
+      "Bash(*Scripts*ac reload*)",
+      "Bash(*ac.exe reload*)",
+      "Bash(*ac.exe\" reload*)",
+      "Bash(*ac.exe' reload*)",
+      "Bash(*ac\" reload*)",
+      "Bash(*ac' reload*)",
+      "PowerShell(uv run ac reload*)",
+      "PowerShell(uv run * ac reload*)",
+      "PowerShell(*Scripts*ac reload*)",
+      "PowerShell(*ac.exe reload*)",
+      "PowerShell(*ac.exe\" reload*)",
+      "PowerShell(*ac.exe' reload*)",
+      "PowerShell(*ac\" reload*)",
+      "PowerShell(*ac' reload*)",
+      "Bash(uv run python*)",
+      "Bash(uv run * python*)",
+      "Bash(*Scripts*python*)",
+      "PowerShell(uv run python*)",
+      "PowerShell(uv run * python*)",
+      "PowerShell(*Scripts*python*)"
     ],
     "deny": [
+      "Bash(ac connect*)",
       "Bash(uv run ac connect*)",
+      "Bash(uv run * ac connect*)",
+      "Bash(*Scripts*ac connect*)",
+      "Bash(*ac.exe connect*)",
+      "Bash(*ac.exe\" connect*)",
+      "Bash(*ac.exe' connect*)",
+      "Bash(*ac\" connect*)",
+      "Bash(*ac' connect*)",
+      "PowerShell(uv run ac connect*)",
+      "PowerShell(uv run * ac connect*)",
+      "PowerShell(*Scripts*ac connect*)",
+      "PowerShell(*ac.exe connect*)",
+      "PowerShell(*ac.exe\" connect*)",
+      "PowerShell(*ac.exe' connect*)",
+      "PowerShell(*ac\" connect*)",
+      "PowerShell(*ac' connect*)",
+      "Bash(ac shell*)",
       "Bash(uv run ac shell*)",
+      "Bash(uv run * ac shell*)",
+      "Bash(*Scripts*ac shell*)",
+      "Bash(*ac.exe shell*)",
+      "Bash(*ac.exe\" shell*)",
+      "Bash(*ac.exe' shell*)",
+      "Bash(*ac\" shell*)",
+      "Bash(*ac' shell*)",
+      "PowerShell(uv run ac shell*)",
+      "PowerShell(uv run * ac shell*)",
+      "PowerShell(*Scripts*ac shell*)",
+      "PowerShell(*ac.exe shell*)",
+      "PowerShell(*ac.exe\" shell*)",
+      "PowerShell(*ac.exe' shell*)",
+      "PowerShell(*ac\" shell*)",
+      "PowerShell(*ac' shell*)",
+      "Bash(ac rdp*)",
       "Bash(uv run ac rdp*)",
+      "Bash(uv run * ac rdp*)",
+      "Bash(*Scripts*ac rdp*)",
+      "Bash(*ac.exe rdp*)",
+      "Bash(*ac.exe\" rdp*)",
+      "Bash(*ac.exe' rdp*)",
+      "Bash(*ac\" rdp*)",
+      "Bash(*ac' rdp*)",
+      "PowerShell(uv run ac rdp*)",
+      "PowerShell(uv run * ac rdp*)",
+      "PowerShell(*Scripts*ac rdp*)",
+      "PowerShell(*ac.exe rdp*)",
+      "PowerShell(*ac.exe\" rdp*)",
+      "PowerShell(*ac.exe' rdp*)",
+      "PowerShell(*ac\" rdp*)",
+      "PowerShell(*ac' rdp*)",
+      "Bash(ac tunnel*)",
       "Bash(uv run ac tunnel*)",
+      "Bash(uv run * ac tunnel*)",
+      "Bash(*Scripts*ac tunnel*)",
+      "Bash(*ac.exe tunnel*)",
+      "Bash(*ac.exe\" tunnel*)",
+      "Bash(*ac.exe' tunnel*)",
+      "Bash(*ac\" tunnel*)",
+      "Bash(*ac' tunnel*)",
+      "PowerShell(uv run ac tunnel*)",
+      "PowerShell(uv run * ac tunnel*)",
+      "PowerShell(*Scripts*ac tunnel*)",
+      "PowerShell(*ac.exe tunnel*)",
+      "PowerShell(*ac.exe\" tunnel*)",
+      "PowerShell(*ac.exe' tunnel*)",
+      "PowerShell(*ac\" tunnel*)",
+      "PowerShell(*ac' tunnel*)",
+      "Bash(ac mcp*)",
       "Bash(uv run ac mcp*)",
+      "Bash(uv run * ac mcp*)",
+      "Bash(*Scripts*ac mcp*)",
+      "Bash(*ac.exe mcp*)",
+      "Bash(*ac.exe\" mcp*)",
+      "Bash(*ac.exe' mcp*)",
+      "Bash(*ac\" mcp*)",
+      "Bash(*ac' mcp*)",
+      "PowerShell(uv run ac mcp*)",
+      "PowerShell(uv run * ac mcp*)",
+      "PowerShell(*Scripts*ac mcp*)",
+      "PowerShell(*ac.exe mcp*)",
+      "PowerShell(*ac.exe\" mcp*)",
+      "PowerShell(*ac.exe' mcp*)",
+      "PowerShell(*ac\" mcp*)",
+      "PowerShell(*ac' mcp*)",
+      "Bash(ac upload*)",
+      "Bash(uv run ac upload*)",
+      "Bash(uv run * ac upload*)",
+      "Bash(*Scripts*ac upload*)",
+      "Bash(*ac.exe upload*)",
+      "Bash(*ac.exe\" upload*)",
+      "Bash(*ac.exe' upload*)",
+      "Bash(*ac\" upload*)",
+      "Bash(*ac' upload*)",
+      "PowerShell(uv run ac upload*)",
+      "PowerShell(uv run * ac upload*)",
+      "PowerShell(*Scripts*ac upload*)",
+      "PowerShell(*ac.exe upload*)",
+      "PowerShell(*ac.exe\" upload*)",
+      "PowerShell(*ac.exe' upload*)",
+      "PowerShell(*ac\" upload*)",
+      "PowerShell(*ac' upload*)",
+      "Bash(ac download*)",
+      "Bash(uv run ac download*)",
+      "Bash(uv run * ac download*)",
+      "Bash(*Scripts*ac download*)",
+      "Bash(*ac.exe download*)",
+      "Bash(*ac.exe\" download*)",
+      "Bash(*ac.exe' download*)",
+      "Bash(*ac\" download*)",
+      "Bash(*ac' download*)",
+      "PowerShell(uv run ac download*)",
+      "PowerShell(uv run * ac download*)",
+      "PowerShell(*Scripts*ac download*)",
+      "PowerShell(*ac.exe download*)",
+      "PowerShell(*ac.exe\" download*)",
+      "PowerShell(*ac.exe' download*)",
+      "PowerShell(*ac\" download*)",
+      "PowerShell(*ac' download*)",
       "Bash(ssh*)",
       "Bash(plink*)",
       "Bash(mstsc*)",
+      "PowerShell(ssh*)",
+      "PowerShell(plink*)",
+      "PowerShell(mstsc*)",
       "Bash(pwsh*)",
       "Bash(powershell*)",
       "Bash(python*)",
       "Bash(python3*)",
+      "PowerShell(pwsh*)",
+      "PowerShell(powershell*)",
+      "PowerShell(python*)",
+      "PowerShell(python3*)",
       "Edit(config/operations.yaml)",
       "Edit(config/inventory.yaml)",
       "Edit(src/access_control/safety.py)"
@@ -637,13 +843,15 @@ alongside this tool bypasses every gate in this document. `ac shell`, `ac rdp`
 and `ac tunnel` hand a human an interactive session, and `ac mcp` is the pipe
 the AgentLighthouse proxy launches, never the agent directly.
 
+[ACCESS_LEVELS.md](ACCESS_LEVELS.md) lists every level, and how to turn each one on and off.
+
 ### 8.3 Read-only production session
 
 ```powershell
 $env:AC_AGENT_ID = "claude/j.doe/INC0001234"
 $env:AC_HOST_KEY_POLICY = "strict"
 
-uv run ac connect prod-app01 --ops windows-health,collect-diagnostics --idle-timeout 1800 --max-lifetime 7200
+uv run ac connect prod-app01 --ops windows-health --idle-timeout 1800 --max-lifetime 7200
 ```
 
 `AC_AGENT_ID` set in the operator's terminal makes the session agent-attached,
@@ -780,9 +988,7 @@ WHERE o.event = 'session.open' AND c.sessionId IS NULL
 ## 9. Summary of gaps
 
 The controls this document recommends that the tool does **not** provide, in
-rough priority order. Each is tracked in
-[../BugFixNchange.md](../BugFixNchange.md#3-open) and
-[production-readiness.md](production-readiness.md).
+rough priority order.
 
 | # | Gap | Impact | Compensating control today |
 |---|---|---|---|

@@ -1,4 +1,4 @@
-"""F-02: a session restricted with ``--ops`` refuses ad-hoc commands.
+"""A session restricted with ``--ops`` refuses ad-hoc commands.
 
 ``--ops`` used to scope catalogue operations only, so ``ac exec`` (and the
 ``run_command`` protocol method behind it, which ``ac mcp`` exposes) still ran

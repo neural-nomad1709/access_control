@@ -1,4 +1,4 @@
-"""F-10: ``ac shell`` and ``ac rdp`` must dial the address the route declares.
+"""``ac shell`` and ``ac rdp`` must dial the address the route declares.
 
 A node's own ``hostname:`` is a convenience default; the address that is valid
 from the hop before it lives on the resolved route leg. ``ac tunnel`` always used
@@ -44,6 +44,13 @@ def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                   from: bastion1
                   automation:  {hostname: localhost, port: 45985, protocol: winrm, preestablished: true}
                   interactive: {hostname: localhost, port: 44001, protocol: rdp, preestablished: true}
+              jump-forwarded-domain:
+                kind: windows
+                username: winuser
+                domain: CORP
+                description: Forwarded already, and joined to a domain
+                auth: {method: password}
+                via: {from: bastion1, hostname: localhost, port: 44002, protocol: rdp}
               jump-winrm-forward-only:
                 kind: windows
                 username: winuser
@@ -76,6 +83,14 @@ def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                   from: bastion1
                   automation:  {hostname: 192.0.2.201, port: 5985, protocol: winrm}
                   interactive: {hostname: 192.0.2.202, port: 3390, protocol: rdp}
+
+              win-domain:
+                kind: windows
+                username: winuser
+                domain: CORP
+                description: Joined to a domain
+                auth: {method: password}
+                via: {from: bastion1, hostname: 192.0.2.203, port: 5985, protocol: winrm}
             """
         ),
         encoding="utf-8",
@@ -160,6 +175,7 @@ class TestShellUsesTheRouteLeg:
         assert result.exit_code == 0, result.output
         kwargs = RecordingEphemeral.last_session.open_tunnel_kwargs
         assert (kwargs["dest_host"], kwargs["dest_port"]) == ("192.0.2.101", 2222)
+        assert "tunnel_only" not in RecordingEphemeral.last_kwargs, "a shell logs in to its target"
 
 
 class TestRdpUsesTheInteractiveLeg:
@@ -251,11 +267,28 @@ class TestPreestablishedForward:
 
         assert result.exit_code == 1
         assert launches == []
-        assert "no forward for rdp" in result.output.replace("\n", " ")
+        output = result.output.replace("\n", " ")
+        assert "no forward for rdp" in output
+        # A loopback leg is pre-established unless it says otherwise, so the
+        # way out is an explicit value -- "remove the key" would change nothing.
+        assert "preestablished: false" in output
+
+    def test_tunnel_to_a_pre_established_leg_says_how_to_build_one(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch, launches
+    ) -> None:
+        monkeypatch.setattr(cli, "attach", lambda node: None)
+        monkeypatch.setattr(cli, "EphemeralSession", ForbiddenEphemeral)
+
+        result = CliRunner().invoke(cli.app, ["tunnel", "linux-forwarded"])
+
+        assert result.exit_code == 1
+        output = result.output.replace("\n", " ")
+        assert "nothing for this command to build" in output
+        assert "preestablished: false" in output
 
 
 class TestRdpLaunchIsAudited:
-    """F-03: the interactive session itself is recorded, not only its tunnel."""
+    """The interactive session itself is recorded, not only its tunnel."""
 
     def test_attached(self, config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         client = RecordingClient()
@@ -285,3 +318,42 @@ class TestRdpLaunchIsAudited:
         assert records[0]["target"] == "win-app01"
         assert records[0]["endpoint"] == "127.0.0.1:55000"
         assert records[0]["credential_staged"] is False
+
+
+class TestRdpNamesTheDomainAccount:
+    """``domain:`` is a separate key in the inventory; mstsc needs both parts."""
+
+    @pytest.mark.parametrize("node", ["win-domain", "jump-forwarded-domain"])
+    def test_attached(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch, node: str
+    ) -> None:
+        client = RecordingClient()
+        monkeypatch.setattr(cli, "attach", lambda node: client)
+
+        result = CliRunner().invoke(cli.app, ["rdp", node])
+
+        assert result.exit_code == 0, result.output
+        [launched] = [kw for m, kw in client.calls if m == "rdp_launched"]
+        assert launched["username"] == "CORP\\winuser"
+
+    def test_ephemeral(self, config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(cli, "attach", lambda node: None)
+        monkeypatch.setattr(cli, "EphemeralSession", AuditedEphemeral)
+
+        result = CliRunner().invoke(cli.app, ["rdp", "win-domain"])
+
+        assert result.exit_code == 0, result.output
+        [(_action, record)] = AuditedEphemeral.last_session.audit.records
+        assert record["username"] == "CORP\\winuser"
+
+    def test_forward_without_a_session(
+        self, config_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(cli, "attach", lambda node: None)
+        monkeypatch.setattr(cli, "EphemeralSession", ForbiddenEphemeral)
+
+        result = CliRunner().invoke(cli.app, ["rdp", "jump-forwarded-domain"])
+
+        assert result.exit_code == 0, result.output
+        [trail] = (tmp_path / "data" / "logs").glob("*.jsonl")
+        assert r'"username": "CORP\\winuser"' in trail.read_text(encoding="utf-8")

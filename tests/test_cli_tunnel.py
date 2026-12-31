@@ -1,4 +1,4 @@
-"""F-07: ``ac tunnel --port`` must reach the transport as ``local_port``.
+"""``ac tunnel --port`` must reach the transport as ``local_port``.
 
 Both CLI paths -- attached to a running daemon, and the ephemeral fallback --
 historically dropped the requested port on the floor and let the OS pick one.
@@ -37,17 +37,44 @@ def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                 description: Test bastion
                 auth:
                   method: password
+                via:
+                  from: local
+                  automation:  {hostname: 127.0.0.1, port: 22, protocol: ssh, preestablished: false}
+                  interactive: {hostname: 127.0.0.1, port: 22, protocol: ssh, preestablished: false}
 
             hosts:
               app01:
                 kind: linux
                 host: 192.0.2.101
                 port: 22
-                path: [bastion1]
                 user: opuser
                 description: Test application server
                 auth:
                   method: password
+                via:
+                  from: bastion1
+                  automation:  {hostname: 192.0.2.101, port: 22, protocol: ssh}
+                  interactive: {hostname: 192.0.2.101, port: 22, protocol: ssh}
+              win-app01:
+                kind: windows
+                user: opuser
+                description: Windows server commanded over WinRM
+                auth:
+                  method: password
+                via:
+                  from: bastion1
+                  automation:  {hostname: 192.0.2.102, port: 5985, protocol: winrm}
+                  interactive: {hostname: 192.0.2.102, port: 3389, protocol: rdp}
+              win-openssh:
+                kind: windows
+                user: opuser
+                description: Windows server commanded over OpenSSH
+                auth:
+                  method: password
+                via:
+                  from: bastion1
+                  automation:  {hostname: 192.0.2.103, port: 22, protocol: ssh}
+                  interactive: {hostname: 192.0.2.103, port: 3389, protocol: rdp}
             """
         ),
         encoding="utf-8",
@@ -106,9 +133,11 @@ class RecordingEphemeral:
     """Context manager matching EphemeralSession's shape."""
 
     last_session: RecordingSession | None = None
+    last_kwargs: dict[str, Any] = {}
 
     def __init__(self, host_id: str, **kwargs: Any) -> None:
         self.host_id = host_id
+        RecordingEphemeral.last_kwargs = kwargs
 
     def __enter__(self) -> RecordingSession:
         session = RecordingSession()
@@ -184,3 +213,26 @@ class TestTunnelPortPropagation:
 
         assert result.exit_code == 0, result.output
         assert "unavailable" not in result.output
+
+
+class TestTunnelLogin:
+    @pytest.mark.parametrize(
+        ("node", "stops_at_the_bastion"),
+        [("win-app01", True), ("app01", False), ("win-openssh", False)],
+    )
+    def test_only_an_ssh_target_is_logged_in_to(
+        self,
+        config_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        node: str,
+        stops_at_the_bastion: bool,
+    ) -> None:
+        """An SSH target anchors the tunnel at itself, whatever system it runs.
+        A WinRM target cannot, so logging in to it would only add a way to fail."""
+        monkeypatch.setattr(cli, "attach", lambda node: None)
+        monkeypatch.setattr(cli, "EphemeralSession", RecordingEphemeral)
+
+        result = CliRunner().invoke(cli.app, ["tunnel", node])
+
+        assert result.exit_code == 0, result.output
+        assert RecordingEphemeral.last_kwargs["tunnel_only"] is stops_at_the_bastion

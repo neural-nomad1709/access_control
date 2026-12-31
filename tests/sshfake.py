@@ -4,7 +4,8 @@ Mocking Paramiko would prove nothing about the part most likely to break: the
 multi-hop chain itself.  This is an actual SSH server built on Paramiko's server
 API, so the tests exercise a genuine handshake, genuine ``publickey``-then-
 ``password`` multi-factor authentication, genuine ``exec`` with exit statuses,
-and genuine ``direct-tcpip`` forwarding -- which is how one hop reaches the next.
+genuine SFTP over a folder on disk, and genuine ``direct-tcpip`` forwarding --
+which is how one hop reaches the next.
 
 Two of these chained together reproduce the bastion → target shape over real
 sockets on localhost.
@@ -12,11 +13,13 @@ sockets on localhost.
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
 
 import paramiko
 
@@ -47,7 +50,7 @@ class AuthPolicy:
 
     username: str = "opuser"
     password: str | None = "bastion-password"
-    #: Require a key *and then* a password, the shape PLAN.md describes for the
+    #: Require a key *and then* a password, the usual shape for a
     #: bastion ("key + password").
     require_key_then_password: bool = False
     accept_any_key: bool = True
@@ -55,12 +58,17 @@ class AuthPolicy:
 
 
 class _Interface(paramiko.ServerInterface):
-    def __init__(self, policy: AuthPolicy, allow_forward: bool) -> None:
+    def __init__(
+        self, policy: AuthPolicy, allow_forward: bool, unreachable_ports: frozenset[int]
+    ) -> None:
         self.policy = policy
         self.allow_forward = allow_forward
+        self.unreachable_ports = unreachable_ports
         self.exec_commands: dict[int, str] = {}
         self.forward_targets: dict[int, tuple[str, int]] = {}
         self.exec_ready = threading.Event()
+        #: Channels Paramiko's own SFTP thread is serving, and will close.
+        self.sftp_channels: set[int] = set()
 
     # -- auth -------------------------------------------------------------
 
@@ -95,13 +103,76 @@ class _Interface(paramiko.ServerInterface):
         self.exec_ready.set()
         return True
 
+    def check_channel_subsystem_request(self, channel: paramiko.Channel, name: str) -> bool:
+        # Claimed before the base class starts the thread and answers the client.
+        self.sftp_channels.add(channel.get_id())
+        if super().check_channel_subsystem_request(channel, name):
+            return True
+        self.sftp_channels.discard(channel.get_id())
+        return False
+
     def check_channel_direct_tcpip_request(
         self, chanid: int, origin: tuple[str, int], destination: tuple[str, int]
     ) -> int:
         if not self.allow_forward:
             return paramiko.common.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+        if destination[1] in self.unreachable_ports:
+            return paramiko.common.OPEN_FAILED_CONNECT_FAILED
         self.forward_targets[chanid] = destination
         return paramiko.common.OPEN_SUCCEEDED
+
+
+#: Where a login starts, so where SFTP resolves a relative path.
+LOGIN_FOLDER = "home/opuser"
+
+
+class _OpenFile(paramiko.SFTPHandle):
+    on_transfer: Callable[[int], None]
+
+    def read(self, offset: int, length: int) -> bytes | int:
+        self.on_transfer(offset)
+        return super().read(offset, length)
+
+    def write(self, offset: int, data: bytes) -> int:
+        self.on_transfer(offset)
+        return super().write(offset, data)
+
+    def stat(self) -> paramiko.SFTPAttributes:
+        return paramiko.SFTPAttributes.from_stat(os.fstat(self.readfile.fileno()))
+
+
+class _Files(paramiko.SFTPServerInterface):
+    """The part of SFTP that a put and a get need, over a folder on this machine."""
+
+    def __init__(self, interface: _Interface, server: FakeSSHServer, root: Path) -> None:
+        super().__init__(interface)
+        self._server = server
+        self._root = root
+
+    def _local(self, path: str) -> Path:
+        return self._root / (path.lstrip("/") if path.startswith("/") else f"{LOGIN_FOLDER}/{path}")
+
+    def stat(self, path: str) -> paramiko.SFTPAttributes | int:
+        try:
+            return paramiko.SFTPAttributes.from_stat(self._local(path).stat())
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+
+    def open(
+        self, path: str, flags: int, attr: paramiko.SFTPAttributes
+    ) -> paramiko.SFTPHandle | int:
+        handle = _OpenFile(flags)
+        # Kept from the opening on: after a copy is cut off the server still works through
+        # what it was asked for, and that must not reach the hook of the next copy.
+        handle.on_transfer = self._server.on_transfer
+        try:
+            handle.readfile = handle.writefile = os.fdopen(
+                os.open(self._local(path), flags | getattr(os, "O_BINARY", 0)),
+                "wb" if flags & os.O_WRONLY else "rb",
+            )
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        return handle
 
 
 class FakeSSHServer:
@@ -114,14 +185,26 @@ class FakeSSHServer:
         responder: Responder | None = None,
         policy: AuthPolicy | None = None,
         allow_forward: bool = True,
+        unreachable_ports: frozenset[int] = frozenset(),
+        files: Path | None = None,
     ) -> None:
         self.name = name
         self.responder = responder or (lambda cmd: CommandResult(stdout=f"ran: {cmd}"))
         self.policy = policy or AuthPolicy()
         self.allow_forward = allow_forward
+        #: Forwarding to these is refused the way a real sshd refuses when the
+        #: destination does not answer.
+        self.unreachable_ports = unreachable_ports
+        #: The folder SFTP serves as ``/``. None offers no SFTP at all.
+        self.files = files
+        #: Called on the serving thread before each block of a copy moves, with the
+        #: block's offset. The copy waits for it, so a test can step in at a known
+        #: point and be sure that the copy is not over yet.
+        self.on_transfer: Callable[[int], None] = lambda _offset: None
         self.port = 0
         self.commands: list[str] = []
         self.forwards: list[tuple[str, int]] = []
+        self.forward_errors: list[str] = []
         self._socket: socket.socket | None = None
         self._threads: list[threading.Thread] = []
         self._stop = threading.Event()
@@ -182,7 +265,10 @@ class FakeSSHServer:
     def _serve_connection(self, client: socket.socket) -> None:
         transport = paramiko.Transport(client)
         transport.add_server_key(host_key())
-        interface = _Interface(self.policy, self.allow_forward)
+        if self.files is not None:
+            (self.files / LOGIN_FOLDER).mkdir(parents=True, exist_ok=True)
+            transport.set_subsystem_handler("sftp", paramiko.SFTPServer, _Files, self, self.files)
+        interface = _Interface(self.policy, self.allow_forward, self.unreachable_ports)
         try:
             transport.start_server(server=interface)
         except paramiko.SSHException:
@@ -211,9 +297,11 @@ class FakeSSHServer:
             self._pump_forward(channel, destination)
             return
 
-        # A session channel: wait briefly for the exec request to arrive.
+        # A session channel: wait briefly to be told what it is for.
         deadline = time.monotonic() + 5
         while chanid not in interface.exec_commands and time.monotonic() < deadline:
+            if chanid in interface.sftp_channels:
+                return
             time.sleep(0.01)
 
         command = interface.exec_commands.pop(chanid, None)
@@ -237,36 +325,41 @@ class FakeSSHServer:
             except Exception:  # noqa: BLE001
                 pass
 
-    @staticmethod
-    def _pump_forward(channel: paramiko.Channel, destination: tuple[str, int]) -> None:
-        """Connect onward and shuttle bytes -- this is what makes hop chaining real."""
-        import select
+    def _pump_forward(self, channel: paramiko.Channel, destination: tuple[str, int]) -> None:
+        """Connect onward and shuttle bytes -- this is what makes hop chaining real.
 
+        One thread per direction, because a real sshd forwards both ways at once:
+        a transfer stalled one way must not stop the other. Both ends block, so a
+        slow reader slows the sender down instead of losing bytes, and anything
+        that does break is kept in ``forward_errors`` where a test can see it.
+        """
         try:
             upstream = socket.create_connection(destination, timeout=10)
         except OSError:
             channel.close()
             return
-        try:
-            channel.setblocking(False)
-            upstream.setblocking(False)
-            while True:
-                readable, _, _ = select.select([channel, upstream], [], [], 1.0)
-                if channel in readable:
-                    data = channel.recv(32768)
-                    if not data:
-                        return
-                    upstream.sendall(data)
-                if upstream in readable:
-                    data = upstream.recv(32768)
-                    if not data:
-                        return
-                    channel.sendall(data)
-        except (OSError, paramiko.SSHException):
-            return
-        finally:
-            for sock in (upstream, channel):
+        upstream.settimeout(None)
+
+        def shuttle(source: Any, sink: Any) -> None:
+            try:
+                while data := source.recv(32768):
+                    sink.sendall(data)
+            except (OSError, EOFError, paramiko.SSHException) as exc:
+                self.forward_errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                # Either side ending ends both, and shutdown() is what wakes the
+                # other thread if it is waiting in recv().
                 try:
-                    sock.close()
-                except Exception:  # noqa: BLE001
+                    upstream.shutdown(socket.SHUT_RDWR)
+                except OSError:
                     pass
+                try:
+                    channel.close()
+                except EOFError:  # the client hung up first
+                    pass
+
+        inbound = threading.Thread(target=shuttle, args=(upstream, channel), daemon=True)
+        inbound.start()
+        shuttle(channel, upstream)
+        inbound.join()
+        upstream.close()

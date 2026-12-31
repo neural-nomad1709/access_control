@@ -69,8 +69,8 @@ name that is missing here.
 
 | Event | Action | Emitted by | Key fields |
 |---|---|---|---|
-| `session.open` | `SESSION_START` | `Session.connect` | `route`, `hops[]` (id, role, source, address, channel, preestablished, context, domain), `allowed_operations[]`, `exec_permitted`, `client_host`, `client_os`, `pid`, `detail` (= route) |
-| `session.degraded` | — | `Session._degrade_to_hop` | `held_at`, `reason`, `note` |
+| `session.open` | `SESSION_START` | `Session.connect` | `route`, `hops[]` (id, role, source, address, channel, preestablished, context, domain), `allowed_operations[]`, `exec_permitted`, `tunnel_only` (`true` when the session only carries a forward and stops at the last SSH hop: `ac rdp` or `ac tunnel`, to a target that is not SSH), `client_host`, `client_os`, `pid`, `detail` (= route) |
+| `session.degraded` | — | `Session._degrade_to_hop` | `held_at`, `reason`, `note`. Not emitted for a `tunnel_only` session, where nothing failed |
 | `session.recovered` | — | `Session.retry_target` | `host_id` |
 | `session.idle_timeout` | — | `SessionServer._watchdog` | `idle_s`, `lifetime_s` |
 | `session.lifetime_timeout` | — | `SessionServer._watchdog`, when `--max-lifetime` is reached | `idle_s`, `lifetime_s` |
@@ -122,8 +122,14 @@ name that is missing here.
 
 | Event | Action | Emitted by | Key fields |
 |---|---|---|---|
-| `file.upload` | `FILE_UPLOAD` | `SessionServer.do_upload` | `detail` (`local -> remote`), `local`, `remote` |
-| `file.download` | `FILE_DOWNLOAD` | `SessionServer.do_download` | `detail` (`remote -> local`), `local`, `remote` |
+| `file.upload` | `FILE_UPLOAD` | `Session._copy` | `source: local`, `target` (the machine the file went to), `detail` (`local -> remote`), `local`, `remote`, `degraded`; `reason` when it failed |
+| `file.download` | `FILE_DOWNLOAD` | `Session._copy` | `source` (the machine the file came from), `target: local`, `detail` (`remote -> local`), `local`, `remote`, `degraded`; `reason` when it failed |
+| `file.upload`, `file.download` | the same | `SessionServer._refuse_agent_copy` | An agent's request, refused: `result: BLOCKED`, `reason`, and the ends and paths it asked for |
+
+`degraded: true` means the copy was to or from the hop the session was held at, made
+on purpose with `:upload` or `:download`. `host_id` still names the session's target.
+A failed or cancelled copy has `result: FAILURE`. A copy refused because the session
+is held is not recorded: nothing was attempted.
 
 ### Errors
 
