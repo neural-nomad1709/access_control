@@ -105,6 +105,10 @@ characters, keeping the head (⅔) and tail (⅓) — a runaway `Get-WinEvent` m
 blow up an agent's context, and the middle is the part least likely to carry the
 diagnosis.
 
+`SSHHop` gives every copy an SFTP channel of its own and runs it on a worker
+thread: Paramiko's SFTP client is not safe to share between threads, and a Ctrl-C
+that lands inside one of its sends would drop the whole connection.
+
 Streams stay separate. `ps_errors`, `ps_warnings`, `ps_verbose` and
 `ps_information` are distinct fields, because an installer that writes its real
 diagnosis to the error stream while exiting 0 is common, and `*>&1` would bury it.
@@ -116,14 +120,21 @@ down in reverse and wipes credentials. Everything it exposes calls
 `require_active()` first, which produces an actionable message when the session
 has expired or a hop has dropped.
 
-Two behaviours worth knowing before changing it:
+Three behaviours worth knowing before changing it:
 
 - **Fallback.** If the target leg fails but the chain stands, `_degrade_to_hop`
   holds the session at the last authenticated node (the *jump server* if PSRP got
-  that far, otherwise the last SSH hop). `exec` then refuses unless the caller
-  passes `allow_degraded=True`, and `operations()` returns an empty list.
+  that far, otherwise the last SSH hop). `exec`, `upload` and `fetch` then refuse
+  unless the caller passes `allow_degraded=True`, which only the operator's prompt
+  does, and `operations()` returns an empty list. The check is
+  `_refuse_if_held`; a `tunnel_only` session is refused either way.
   `retry_target()` re-attempts the final leg without re-authenticating anything
   below it.
+- **File copies.** `upload` and `fetch` go through `_copy`, which moves the file and
+  writes the audit record itself, so no caller can copy without a record. The
+  record names the machine the file really went to or came from. Any error becomes
+  an `AccessControlError`; Ctrl-C is recorded and passed on. The daemon refuses an
+  agent's copy before it gets here (`_refuse_agent_copy`).
 - **Direct WinRM.** When there is no SSH hop and the endpoint is not
   pre-established, `_connect_winrm` connects straight to the declared address.
   That only happens for an explicit `via: {from: local}` edge, so "declared, never
@@ -281,7 +292,7 @@ resilience feature.
 ### A new operation
 
 Edit `config/operations.yaml`. No code. See
-[../guides/operations-guide.md](../guides/operations-guide.md).
+[../guides/authoring-guide.md](../guides/authoring-guide.md#part-1--hosts-and-operations).
 
 ### A new host or hop
 
@@ -328,8 +339,7 @@ first match wins). Two things to get right:
 - **Watch `\b` against punctuation.** `\b/x\b` does *not* match ` /x ` — the
   boundary before `/` fails after a space. Use `[/-]x\b`.
 
-Both of these were live bugs caught by the test suite; there are regression tests
-for each in `tests/test_security.py`.
+There are regression tests for both in `tests/test_security.py`.
 
 ### A new preflight check
 
@@ -337,7 +347,7 @@ Add a `check_*(session, …) -> CheckResult` to `preflight.py` and call it from
 `run_preflight`, after the four connection checks. Give it a `remedy` — a failing
 check that does not say what to do about it is half a feature. Then document the
 `preflight:` key in [../CONFIGURATION.md](../CONFIGURATION.md#51-preflight) and
-[../guides/instructions-guide.md](../guides/instructions-guide.md).
+[../guides/authoring-guide.md](../guides/authoring-guide.md#part-2--task-briefs-and-campaigns).
 
 ### A new CLI command
 

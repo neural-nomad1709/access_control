@@ -1,5 +1,5 @@
-"""The library log: its level follows ``logging.level`` (F-05) and neither it
-nor ``errors.log`` grows without bound (F-06).
+"""The library log: its level follows ``logging.level`` and neither it
+nor ``errors.log`` grows without bound.
 
 ``logging.level`` applies to ``transport.log`` only. The audit trail is evidence
 and is never filtered by level.

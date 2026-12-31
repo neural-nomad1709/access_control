@@ -10,7 +10,7 @@ authenticated hop chain the automation uses.  Two situations need that:
   on.  This is the bootstrap the whole design falls back to.
 
 Credential handling defaults to *not* staging a password: ``mstsc`` prompts for
-it, which is exactly the manual-entry model PLAN.md asks for.  Staging via
+it, so it is typed by hand like every other one.  Staging via
 ``cmdkey`` is opt-in, and the stored credential is always removed afterwards --
 including if the process is interrupted.
 """
@@ -116,15 +116,24 @@ def stage_credential(endpoint: str, username: str, password: str) -> str:
     return target
 
 
-def write_rdp_file(endpoint: str, username: str | None, extra: dict[str, str] | None = None) -> Path:
+def write_rdp_file(
+    endpoint: str,
+    username: str | None,
+    extra: dict[str, str] | None = None,
+    *,
+    prompt: bool,
+) -> Path:
     """Write a minimal ``.rdp`` file so the username is pre-filled.
+
+    ``prompt`` makes Windows ask for the password; without it ``mstsc`` signs in
+    with a credential already staged for ``endpoint``.
 
     No password is ever written -- only the address, the username, and settings
     that make the session usable.  The file lands outside the repository.
     """
     settings = {
         "full address:s": endpoint,
-        "prompt for credentials:i": "0" if username else "1",
+        "prompt for credentials:i": "1" if prompt else "0",
         "administrative session:i": "0",
         "screen mode id:i": "2",
         "authentication level:i": "0",
@@ -170,7 +179,7 @@ def launch_rdp(
                 )
             session.staged_credential = stage_credential(endpoint, username, password)
 
-        session.rdp_file = write_rdp_file(endpoint, username if stage_credentials else None)
+        session.rdp_file = write_rdp_file(endpoint, username, prompt=not stage_credentials)
 
         argv = ["mstsc", str(session.rdp_file)]
         if full_screen:
@@ -180,7 +189,7 @@ def launch_rdp(
         # torn down by a fast caller.
         time.sleep(RDP_READY_GRACE_S)
         return session
-    except Exception:
+    except BaseException:  # Ctrl-C during the pause must not leave a staged credential
         session.cleanup()
         raise
 

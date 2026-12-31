@@ -1,7 +1,7 @@
 """Filesystem locations used by the utility.
 
 Audit logs and session state deliberately live *outside* the repository.  This
-repo sits inside a OneDrive-synced folder, so anything written here would be
+repo may sit inside a cloud-synced folder, where anything written here would be
 uploaded to the cloud -- captured server output must not be.
 """
 

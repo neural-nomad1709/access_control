@@ -1,7 +1,7 @@
 """Append-only audit trail.
 
-PLAN.md requires that every activity is logged with an agent id, session id and
-enough surrounding detail to "track back in case things go south".  Each action
+Every activity is logged with an agent id, session id and
+enough surrounding detail to reconstruct what happened.  Each action
 appends one JSON object to ``<log_dir>/<session_id>.jsonl``, flushed immediately
 so an abrupt termination still leaves a complete trail up to the last action.
 
@@ -390,10 +390,26 @@ class AuditLog:
 
 
 def load_session(session_id: str, directory: Path | None = None) -> list[dict[str, Any]]:
-    """Read a past session's trail back off disk (for ``ac audit``)."""
-    path = (directory or log_dir()) / f"{session_id}.jsonl"
-    if not path.exists():
-        return []
+    """Read a past session's trail back off disk (for ``ac audit``).
+
+    Takes the ``session_id`` people are shown, or the ``trace_id`` that names
+    the file. Both end in the same suffix, which narrows the search; the records
+    themselves decide.
+    """
+    base = directory or log_dir()
+    path = base / f"{session_id}.jsonl"
+    if path.exists():
+        return _read_trail(path)
+    suffix = session_id.rpartition("-")[2]
+    for path in sorted(base.glob("*.jsonl"), reverse=True):
+        if path.stem.endswith(f"-{suffix}"):
+            records = _read_trail(path)
+            if records and records[0].get("sessionId") == session_id:
+                return records
+    return []
+
+
+def _read_trail(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()

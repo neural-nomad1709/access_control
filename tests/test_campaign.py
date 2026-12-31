@@ -38,14 +38,14 @@ def env(tmp_path: Path, monkeypatch):
                 domain: corp
                 tags: [windows]
                 auth: {transport: ntlm}
-                via: {from: local, hostname: 10.0.0.10, port: 5985, protocol: winrm}
+                via: {from: local, hostname: 192.0.2.10, port: 5985, protocol: winrm}
               win-b:
                 kind: windows
                 username: svc
                 domain: corp
                 tags: [windows]
                 auth: {transport: ntlm}
-                via: {from: local, hostname: 10.0.0.11, port: 5985, protocol: winrm}
+                via: {from: local, hostname: 192.0.2.11, port: 5985, protocol: winrm}
             """
         ).strip(),
         encoding="utf-8",

@@ -1,7 +1,7 @@
 """End-to-end loops over real sockets.
 
-PLAN.md asks for at least two complete cycles before the product is called
-ready. These run the whole stack -- config, credential prompting, a real SSH
+Two complete cycles through the product.
+These run the whole stack -- config, credential prompting, a real SSH
 handshake with key-then-password multi-factor, a real ``direct-tcpip`` hop to a
 second server, the engine, the audit trail, and the loopback session protocol --
 against SSH servers started in-process.
@@ -12,7 +12,7 @@ against SSH servers started in-process.
           agent remediates, re-runs only the failed step, and succeeds.
 
 What these cannot cover is the WinRM leg, which needs a real Windows host; that
-part is verified against the live environment per docs/testing.md.
+part is verified against the live environment per docs/guides/testing.md.
 """
 
 from __future__ import annotations
@@ -37,7 +37,12 @@ from access_control.config import load_inventory, load_operations
 from access_control.credentials import CredentialStore
 from access_control.daemon import SessionClient, SessionDescriptor, SessionServer
 from access_control.engine import Engine
-from access_control.errors import ConnectionFailed, PermissionRequired, SessionError
+from access_control.errors import (
+    AccessControlError,
+    ConnectionFailed,
+    PermissionRequired,
+    SessionError,
+)
 from access_control.session import Session
 from access_control.transport.ssh import connect_chain
 from sshfake import AuthPolicy, CommandResult, FakeSSHServer
@@ -71,7 +76,7 @@ def client_key(tmp_path: Path) -> Path:
 class ScriptedPrompter:
     """Answers password prompts from a per-node map, recording every prompt.
 
-    The recorded labels are the assertion that matters for PLAN.md's security
+    The recorded labels are the assertion that matters for the security
     requirement: a distinct prompt must appear for every hop.
     """
 
@@ -98,7 +103,21 @@ class ScriptedPrompter:
         return [self._answer(title) for _ in prompts]
 
 
-def build_config(tmp_path: Path, bastion_port: int, target_port: int, key_file: Path) -> Path:
+def build_config(
+    tmp_path: Path,
+    bastion_port: int,
+    target_port: int,
+    key_file: Path,
+    *,
+    target_preestablished: bool | None = False,
+) -> Path:
+    """Both fakes listen on 127.0.0.1, so the target's address as seen from the
+    bastion is a loopback one. ``target_preestablished`` is written on that leg;
+    ``None`` leaves the key out, so the loopback guess decides."""
+    target_key = (
+        "" if target_preestablished is None
+        else f", preestablished: {str(target_preestablished).lower()}"
+    )
     directory = tmp_path / "config"
     directory.mkdir(exist_ok=True)
     (directory / "inventory.yaml").write_text(
@@ -114,18 +133,25 @@ def build_config(tmp_path: Path, bastion_port: int, target_port: int, key_file: 
                 auth:
                   method: key+password
                   key_file: {key_file.as_posix()}
+                via:
+                  from: local
+                  automation:  {{hostname: 127.0.0.1, port: {bastion_port}, protocol: ssh, preestablished: false}}
+                  interactive: {{hostname: 127.0.0.1, port: {bastion_port}, protocol: ssh, preestablished: false}}
 
             hosts:
               app01:
                 kind: linux
                 host: 127.0.0.1
                 port: {target_port}
-                path: [bastion1]
                 user: opuser
                 description: Test application server
                 tags: [linux]
                 auth:
                   method: password
+                via:
+                  from: bastion1
+                  automation:  {{hostname: 127.0.0.1, port: {target_port}, protocol: ssh{target_key}}}
+                  interactive: {{hostname: 127.0.0.1, port: {target_port}, protocol: ssh{target_key}}}
             """
         ),
         encoding="utf-8",
@@ -300,7 +326,7 @@ class TestLoopOneHappyPath:
         # The prompts must be distinguishable, or an operator types the wrong one.
         assert prompter.prompts[0] != prompter.prompts[1]
 
-        # PLAN.md: "we access bastion through key + password". The server
+        # A bastion that wants a key and then a password. The server
         # accepted the key, asked for another factor, and got the password --
         # the OpenSSH `AuthenticationMethods publickey,password` chain.
         assert bastion.policy.attempts == ["publickey", "password"], bastion.policy.attempts
@@ -512,6 +538,133 @@ class TestAgentPath:
             server.shutdown("closed")
             thread.join(timeout=5)
 
+    def test_a_session_held_at_the_bastion_is_the_agents_once_the_target_comes_up(
+        self, environment, tmp_path: Path
+    ) -> None:
+        """The operator connects, the target refuses, the operator fixes it and
+        types :retry. The agent stays attached throughout, and nothing it asks for
+        may run on the bastion in the meantime."""
+        config, bastion, target, _state = environment
+        target.policy.password = "changed-by-someone-else"
+        prompter = ScriptedPrompter(
+            {"Test bastion": BASTION_PASSWORD, "Test application server": TARGET_PASSWORD}
+        )
+        session = make_session(config, prompter, tmp_path, fallback_to_hop=True).connect()
+        assert session.degraded
+
+        server = SessionServer(session)
+        ready = threading.Event()
+        holder: dict[str, SessionDescriptor] = {}
+
+        def on_ready(descriptor: SessionDescriptor) -> None:
+            holder["d"] = descriptor
+            ready.set()
+
+        server.on_ready = on_ready
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        assert ready.wait(timeout=10)
+
+        try:
+            client = SessionClient(holder["d"], timeout=30)
+            with pytest.raises(AccessControlError, match="held at 'bastion1'"):
+                client.call("run_command", command="hostname", agent_caller=True)
+            assert bastion.commands == [] and target.commands == []
+
+            target.policy.password = TARGET_PASSWORD
+            assert session.retry_target()
+
+            result = client.call("run_command", command="hostname", agent_caller=True)
+            assert result["stdout"].strip() == "app01.internal"
+            assert len(target.commands) == 1 and "hostname" in target.commands[0]
+            assert bastion.commands == []
+        finally:
+            server.shutdown("closed")
+            thread.join(timeout=5)
+
+        assert session.audit is not None
+        [start] = [r for r in session.audit.records if r.get("action") == "SESSION_START"]
+        assert start["tunnel_only"] is False
+        [held] = session.audit.by_event("session.degraded")
+        assert held["held_at"] == "bastion1"
+        assert "authentication failed" in held["reason"]
+        [failure] = session.audit.by_event("error")
+        assert failure["message"].startswith("target leg failed: ")
+        assert session.audit.by_event("session.recovered")
+
+    def test_gated_work_over_mcp_waits_for_the_operators_approve(
+        self, environment, tmp_path: Path
+    ) -> None:
+        """A session opened from a plain terminal, with no --agent-id: the MCP
+        door still holds the agent's gated run until the operator types
+        :approve, and only the next run goes through."""
+        import re
+
+        from rich.console import Console
+
+        from access_control.gatekeeper import LocalGatekeeper
+        from access_control.mcp_server import McpServer
+        from access_control.operator_shell import OperatorShell
+
+        config, _bastion, _target, state = environment
+        prompter = ScriptedPrompter(
+            {"Test bastion": BASTION_PASSWORD, "Test application server": TARGET_PASSWORD}
+        )
+        session = make_session(config, prompter, tmp_path)
+        session.gatekeeper = LocalGatekeeper()
+        session.connect()
+        assert session.agent_attached is False
+
+        server = SessionServer(session)
+        ready = threading.Event()
+        holder: dict[str, SessionDescriptor] = {}
+
+        def on_ready(descriptor: SessionDescriptor) -> None:
+            holder["d"] = descriptor
+            ready.set()
+
+        server.on_ready = on_ready
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        assert ready.wait(timeout=10)
+
+        def mcp_install(package: str) -> dict:
+            return mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "ac_run_operation",
+                "arguments": {"operation_id": "install-app", "params": {"package": package},
+                              "confirmed": True},
+            }})["result"]
+
+        try:
+            mcp = McpServer(SessionClient(holder["d"], timeout=30))
+
+            held = mcp_install("nginx")
+            assert held["isError"] is True
+            request_id = re.search(r"apr-[0-9a-f]{6}", held["content"][0]["text"]).group(0)
+            assert state.installed == []
+
+            out, err = io.StringIO(), io.StringIO()
+            OperatorShell(session, Console(file=out, width=200), Console(file=err, width=200)
+                          )._meta(f"approve {request_id}")
+            assert err.getvalue() == ""
+
+            ran = mcp_install("nginx")
+            assert ran["isError"] is False, ran["content"][0]["text"]
+            assert state.installed == ["nginx"]
+
+            # One approval, one run.
+            assert mcp_install("nginx")["isError"] is True
+            assert state.installed == ["nginx"]
+
+            # A human's --confirm from a plain terminal is unaffected.
+            human = SessionClient(holder["d"], timeout=30)
+            human.call("run_operation", operation_id="install-app",
+                       params={"package": "curl"}, confirmed=True)
+            assert state.installed == ["nginx", "curl"]
+        finally:
+            server.shutdown("closed")
+            thread.join(timeout=5)
+
 
 # --------------------------------------------------------------------------
 # Failure modes of the chain itself
@@ -601,16 +754,23 @@ class TestChainFailures:
                         auth:
                           method: key+password
                           key_file: {client_key.as_posix()}
+                        via:
+                          from: local
+                          automation:  {{hostname: 127.0.0.1, port: {bastion.port}, protocol: ssh, preestablished: false}}
+                          interactive: {{hostname: 127.0.0.1, port: {bastion.port}, protocol: ssh, preestablished: false}}
                     hosts:
                       app01:
                         kind: linux
                         host: 127.0.0.1
                         port: {target.port}
-                        path: [bastion1]
                         user: opuser
                         description: Test application server
                         auth:
                           method: password
+                        via:
+                          from: bastion1
+                          automation:  {{hostname: 127.0.0.1, port: {target.port}, protocol: ssh, preestablished: false}}
+                          interactive: {{hostname: 127.0.0.1, port: {target.port}, protocol: ssh, preestablished: false}}
                     """
                 ),
                 encoding="utf-8",
@@ -653,7 +813,7 @@ class TestChainFailures:
             inventory = load_inventory(config / "inventory.yaml")
             creds = CredentialStore(prompter=ScriptedPrompter({"Test bastion": BASTION_PASSWORD}))
             hops = connect_chain([inventory.hop("bastion1")], creds)
-            tunnel = LocalTunnel(hops[0], "10.0.0.102", 5985)
+            tunnel = LocalTunnel(hops[0], "192.0.2.102", 5985)
             try:
                 port = tunnel.start()
                 client = _socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -743,7 +903,7 @@ class TestChainFailures:
     ) -> None:
         """The bastion password is already typed; a dead target must not waste it.
 
-        Found the hard way against a live CVT bastion: the target leg failed,
+        Found the hard way against a live staging bastion: the target leg failed,
         `ac connect` tore the whole chain down, and the only way to look at the
         bastion that had just authenticated was to connect again and retype
         every password. The chain stays up instead, held at the last hop.
@@ -974,3 +1134,41 @@ class TestOperatorPrompt:
                 assert "this is app01" in printed
             finally:
                 session.close()
+
+
+# --------------------------------------------------------------------------
+# A target on the bastion's own loopback
+# --------------------------------------------------------------------------
+
+
+class TestLoopbackOnTheBastion:
+    def _connect(self, environment, tmp_path: Path, client_key: Path, preestablished):
+        _config, bastion, target, _state = environment
+        config = build_config(
+            tmp_path, bastion.port, target.port, client_key, target_preestablished=preestablished
+        )
+        prompter = ScriptedPrompter(
+            {"Test bastion": BASTION_PASSWORD, "Test application server": TARGET_PASSWORD}
+        )
+        session = make_session(config, prompter, tmp_path)
+        session.connect()
+        session.close()
+        return bastion, target
+
+    def test_an_explicit_false_is_forwarded_by_the_bastion(
+        self, environment, tmp_path: Path, client_key: Path
+    ) -> None:
+        """`preestablished: false` means the bastion's own 127.0.0.1, so the
+        bastion must carry the connection rather than this machine dialling it."""
+        bastion, target = self._connect(environment, tmp_path, client_key, False)
+        assert bastion.forwards == [("127.0.0.1", target.port)]
+        assert target.policy.attempts == ["password"]
+
+    def test_without_the_key_a_loopback_leg_is_still_a_local_tunnel(
+        self, environment, tmp_path: Path, client_key: Path
+    ) -> None:
+        """Configs that never wrote the key keep their meaning: a loopback
+        address is the local end of a tunnel that already exists."""
+        bastion, target = self._connect(environment, tmp_path, client_key, None)
+        assert bastion.forwards == []
+        assert target.policy.attempts == ["password"]

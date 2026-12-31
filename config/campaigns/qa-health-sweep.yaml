@@ -32,6 +32,6 @@ targets:
 
   # Same brief, retargeted to another host by overriding `host:`. Uncomment when
   # that host exists in inventory.yaml and has a live session:
-  # - host: appwin-qa-vpn
+  # - host: win-target02-dev
   #   brief: config/briefs/qa-health.yaml
   #   note: second QA app server

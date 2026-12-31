@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
-from access_control.audit import EV_BLOCKED, EV_OPERATION_END, EV_STEP_END
+from access_control.audit import (
+    EV_BLOCKED,
+    EV_OPERATION_END,
+    EV_SESSION_OPEN,
+    EV_STEP_END,
+    AuditLog,
+    load_session,
+)
+from access_control.cli import app
+from access_control.config import load_inventory
+from access_control.context import AgentIdentity
+from access_control.daemon import build_audit
 from access_control.engine import Engine, evaluate, tail_command
 from access_control.errors import ConfigError, PermissionRequired, TemplateError
 from access_control.template import placeholders, render
@@ -239,7 +253,7 @@ class TestFailureDiagnosis:
 
 
 class TestOperationReport:
-    """PLAN.md: an end-to-end summary after each operation, to share with the user."""
+    """An end-to-end summary after each operation, to share with the user."""
 
     def test_success_report_states_the_verdict_plainly(self, make_session, audit_log) -> None:
         session = make_session("win01", responder=lambda c: ok(c, "hi"), audit=audit_log)
@@ -268,7 +282,7 @@ class TestOperationReport:
         assert "--start-at boom" in report
 
     def test_failure_report_lists_the_steps_never_reached(self, make_session) -> None:
-        """F-09: the steps a failure skipped are part of what the reader must know."""
+        """The steps a failure skipped are part of what the reader must know."""
         session = make_session("win01", responder=lambda c: ok(c, exit_code=1603))
         report = Engine(session).run_operation("failing-op").report_markdown()
         assert "**Not reached:** never-reached" in report
@@ -375,6 +389,113 @@ class TestAuditTrail:
         assert audit_log.path.exists()
         assert audit_log.path.with_suffix(".md").exists()
         assert "echo-op" in audit_log.path.with_suffix(".md").read_text(encoding="utf-8")
+
+
+class TestReadingATrailBack:
+    """The log file is named by `trace_id`; people are shown the `session_id`."""
+
+    @pytest.fixture
+    def cli_files(self, config_files, tmp_path, monkeypatch) -> Path:
+        """`ac` reads this config folder and keeps its data under tmp_path."""
+        monkeypatch.setenv("AC_CONFIG_DIR", str(config_files))
+        monkeypatch.setenv("AC_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.delenv("AC_LOG_DIR", raising=False)
+        return config_files
+
+    @staticmethod
+    def _trail(directory: Path, host_id: str) -> AuditLog:
+        identity = AgentIdentity.create()
+        log = AuditLog(
+            session_id=identity.session_id,
+            agent_id=identity.agent_id,
+            trace_id=identity.trace_id,
+            host_id=host_id,
+            directory=directory,
+        )
+        log.emit(EV_SESSION_OPEN)
+        log.action("SSH_CONNECT", target=host_id)
+        return log
+
+    def test_either_id_finds_the_session(self, tmp_path) -> None:
+        self._trail(tmp_path, "win-app01")
+        wanted = self._trail(tmp_path, "win-app02")
+        for name in (wanted.session_id, wanted.trace_id):
+            records = load_session(name, tmp_path)
+            assert [r["host_id"] for r in records] == ["win-app02", "win-app02"], name
+
+    def test_an_id_that_only_looks_similar_finds_nothing(self, tmp_path) -> None:
+        log = self._trail(tmp_path, "win-app01")
+        suffix = log.session_id.removeprefix("SES-")
+        for name in (suffix, f"OTHER-{suffix}", log.agent_id, "SES-", "SES-*", ""):
+            assert load_session(name, tmp_path) == [], name
+
+    @pytest.mark.parametrize("command", ["audit", "timeline"])
+    def test_the_id_ac_audit_lists_opens_the_trail(
+        self, command, cli_files, tmp_path
+    ) -> None:
+        self._trail(tmp_path / "data" / "logs", "win-app01")
+        listed = CliRunner().invoke(app, ["audit", "--json"])
+        session_id = json.loads(listed.stdout)[0]["session_id"]
+        assert session_id.startswith("SES-")
+
+        result = CliRunner().invoke(app, [command, session_id])
+
+        assert result.exit_code == 0, result.output
+        assert "win-app01" in result.output
+
+    @pytest.mark.parametrize("setting", ["AC_LOG_DIR", "logging.path"])
+    @pytest.mark.parametrize("command", ["audit", "timeline"])
+    def test_the_trail_is_read_from_the_folder_sessions_write_to(
+        self, command, setting, cli_files, tmp_path, monkeypatch
+    ) -> None:
+        collected = tmp_path / "collected"
+        self._send_trails_to(collected, setting, cli_files, monkeypatch)
+        _, log = build_audit(load_inventory(), "win-app01")
+        log.emit(EV_SESSION_OPEN)
+        log.action("SSH_CONNECT", target="win-app01")
+        assert log.path.parent == collected
+
+        listed = CliRunner().invoke(app, ["audit", "--json"])
+        assert [s["session_id"] for s in json.loads(listed.stdout)] == [log.session_id]
+        result = CliRunner().invoke(app, [command, log.session_id])
+        assert result.exit_code == 0, result.output
+        assert "win-app01" in result.output
+
+    def test_looking_for_a_trail_creates_no_folder(
+        self, cli_files, tmp_path, monkeypatch
+    ) -> None:
+        missing = tmp_path / "missing"
+        monkeypatch.setenv("AC_LOG_DIR", str(missing))
+        listed = CliRunner().invoke(app, ["audit"])
+        assert listed.exit_code == 0 and "No sessions recorded yet" in listed.output
+        opened = CliRunner().invoke(app, ["timeline", "SES-3f9a1c"])
+        assert opened.exit_code == 1 and "no audit trail" in opened.output
+        assert not missing.exists()
+
+    def test_a_broken_inventory_does_not_hide_the_trails(self, cli_files, tmp_path) -> None:
+        log = self._trail(tmp_path / "data" / "logs", "win-app01")
+        (cli_files / "inventory.yaml").write_text("hosts: [", encoding="utf-8")
+        result = CliRunner().invoke(app, ["audit", log.session_id, "--json"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)[0]["sessionId"] == log.session_id
+        assert "inventory could not be read" in " ".join(result.stderr.split())
+
+    @pytest.mark.parametrize("setting", ["AC_LOG_DIR", "logging.path"])
+    def test_doctor_names_the_folder_sessions_write_to(
+        self, setting, cli_files, tmp_path, monkeypatch
+    ) -> None:
+        collected = tmp_path / "collected"
+        self._send_trails_to(collected, setting, cli_files, monkeypatch)
+        shown = CliRunner().invoke(app, ["doctor"]).output
+        assert str(collected) in re.sub(r"[\s|│]", "", shown)
+
+    @staticmethod
+    def _send_trails_to(directory: Path, setting: str, config: Path, monkeypatch) -> None:
+        if setting == "AC_LOG_DIR":
+            monkeypatch.setenv(setting, str(directory))
+            return
+        with (config / "inventory.yaml").open("a", encoding="utf-8") as inventory:
+            inventory.write(f"\nlogging:\n  path: '{directory}'\n")
 
 
 class TestActionLogging:

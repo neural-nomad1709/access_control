@@ -238,7 +238,7 @@ class TestCredentials:
         assert prompter.calls == 1
 
     def test_each_node_is_prompted_separately(self) -> None:
-        """PLAN.md: a password is entered at every stage, not shared between them."""
+        """A password is entered at every stage, not shared between them."""
         prompter = _ScriptedPrompter(["bastion-pw", "jump-pw", "target-pw"])
         store = CredentialStore(prompter=prompter)
         for node in ("bastion1", "jump1", "target1"):

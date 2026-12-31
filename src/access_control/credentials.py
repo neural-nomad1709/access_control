@@ -1,8 +1,7 @@
 """Interactive credential collection.
 
-PLAN.md is explicit: *"at each stage password will be prompted to user for user
-entry in every case (like bastion, jump server and target server)"*.  Nothing is
-stored -- no keyring, no file, no environment variable by default.  Secrets live
+A password is prompted for at every stage: bastion, jump server and target
+server, each on its own.  Nothing is stored -- no keyring, no file, no environment variable by default.  Secrets live
 in this process's memory, are registered with :mod:`.redact` the moment they are
 collected, and are wiped on disconnect.
 

@@ -93,7 +93,9 @@ codes — which is precisely what makes "read the logs and fix the problem"
 possible.
 
 **RDP is still here**, for the job it is genuinely good at: `ac rdp <host>` opens
-a tunnel and launches `mstsc` so a *human* can take over a session. That also
+a tunnel and launches `mstsc` so a *human* can take over a session. It asks for
+the bastion logins only (a host with `automation: ssh` is logged in to as well);
+Windows then asks for the target's password. That also
 serves as the bootstrap — if WinRM is disabled on a host, RDP in once, run
 `Enable-PSRemoting -Force`, and it is automatable from then on.
 
@@ -158,8 +160,9 @@ Never type a password into the chat. It would be recorded in the conversation.
 
 ## Configuration
 
-Two YAML files, both safe to commit and share across the company — they contain
-**no secrets**, only topology and the operations permitted on each host.
+Two YAML files. They contain **no secrets**, only topology and the operations
+permitted on each host. `inventory.yaml` does name your real servers and logins, so
+`.gitignore` keeps it out of this repository: share it only through a private one.
 
 - `config/inventory.yaml` — one block per machine: who it is, and how it is reached.
 - `config/operations.yaml` — the operation catalog, bound to hosts by `host_id`.
@@ -188,8 +191,8 @@ hops:
     auth: {transport: ntlm}
     via:
       from: bastion1           # addresses below are as seen FROM bastion1
-      automation:  {hostname: 10.20.4.11, port: 5985, protocol: winrm}
-      interactive: {hostname: 10.20.4.11, port: 3389, protocol: rdp}
+      automation:  {hostname: 198.51.100.11, port: 5985, protocol: winrm}
+      interactive: {hostname: 198.51.100.11, port: 3389, protocol: rdp}
 ```
 
 `automation` and `interactive` are separate fields because RDP carries pixels and
@@ -201,9 +204,10 @@ not retry into a path that was never permitted. A route may not cross an
 environment boundary, so a QA bastion cannot become a way into production.
 
 Because connectivity is part of the machine's own block, commenting a machine out
-takes its route with it, and there is no second place to keep in sync. A standalone
-`routes:` list and the per-host `path: [bastion1, jump1]` shorthand still load and
-compile to the same graph, but cannot be combined with `via:` in one file.
+takes its route with it, and there is no second place to keep in sync. `via:` is
+the only way to declare connectivity: the older top-level `routes:` list and
+per-host `path:` shorthand are refused at load time, with a message saying how to
+move them onto `via:`.
 
 Every setting, default and environment variable:
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
@@ -216,7 +220,7 @@ workstation, one checkout:
 ```
 workstation
   ├─ Python 3.12+ and uv
-  ├─ this repository (config/ committed and shared)
+  ├─ this repository (your inventory.yaml stays private)
   ├─ ~/.ssh/  keys + known_hosts          (per user, never in the repo)
   └─ %LOCALAPPDATA%\access_control\
        ├─ logs/      audit trails, summaries, transport.log, errors.log
@@ -234,23 +238,22 @@ Running it in production — monitoring, backup, maintenance and upgrades — is
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | Prerequisites, setup, validation |
 | [docs/guides/runbook.md](docs/guides/runbook.md) | **Part 1: running it step by step. Part 2: troubleshooting by symptom** |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every setting, default and environment variable |
-| [docs/guides/operations-guide.md](docs/guides/operations-guide.md) | Adding a host, writing an operation |
-| [docs/guides/instructions-guide.md](docs/guides/instructions-guide.md) | Task briefs, campaigns, and the rules for instructing the agent |
+| [docs/guides/authoring-guide.md](docs/guides/authoring-guide.md) | **Part 1: adding a host, writing an operation. Part 2: task briefs, campaigns, and the rules for instructing the agent** |
+| [docs/ACCESS_LEVELS.md](docs/ACCESS_LEVELS.md) | What an agent may do, and how to turn each level on and off |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, data flows, auth and authz, trust zones |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, controls, hardening, incident response |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Production use, monitoring, backup, upgrades |
 | [docs/CLAUDE_PRODUCTION_GUARDRAILS.md](docs/CLAUDE_PRODUCTION_GUARDRAILS.md) | Deploying Claude against a live production session |
 | [docs/guides/features.md](docs/guides/features.md) | Every feature, and how it compares to plink, Ansible, mRemoteNG, Teleport and PAM tools |
 | [docs/implementation/](docs/implementation/README.md) | Module contracts, CLI reference, audit events, wire protocol |
-| [docs/integration/README.md](docs/integration/README.md) | **Integrated with AgentLighthouse:** its own commands, the MCP proxy, the plan, the history |
+| [docs/INTEGRATION.md](docs/INTEGRATION.md) | **Integrated with AgentLighthouse:** its own commands, the MCP proxy, one SIEM stream, current limits |
 | [docs/guides/testing.md](docs/guides/testing.md) | Test strategy and the two end-to-end loops |
-| [BugFixNchange.md](BugFixNchange.md) | Release notes, what is fixed, and what is open |
 
 ### Standalone, or integrated with AgentLighthouse
 
-This README, and everything in `docs/` outside `docs/integration/`, describes
-the **standalone product**. It needs no AgentLighthouse install or checkout, and
-every command shown here is a standalone command.
+This README, and every document except `docs/INTEGRATION.md`, describes the
+**standalone product**. It needs no AgentLighthouse install or checkout, and every
+command shown here is a standalone command.
 
 Optionally, the tool can run integrated with
 [AgentLighthouse](https://github.com/neural-nomad1709/agentlighthouse) as its
@@ -258,9 +261,8 @@ governance plane: identity-bound default-deny tool policy, output scanning with
 taint escalation, approvals from a control plane as well as the operator
 prompt, and a signed, hash-chained receipt ledger verifiable offline with
 `al-verify`.
-The integrated mode has its own install, run and test commands, its current
-state and its plan in
-**[docs/integration/README.md](docs/integration/README.md)**.
+The integrated mode has its own install, run and test commands, described in
+**[docs/INTEGRATION.md](docs/INTEGRATION.md)**.
 
 **Deciding whether this is the right tool?** Start with
 [docs/guides/features.md](docs/guides/features.md). It is candid about where
@@ -282,9 +284,14 @@ tool dials that instead.
 authenticated chain, for any client to use:
 
 ```powershell
-uv run ac tunnel JumpServer01
-# 127.0.0.1:53001  ->  10.20.4.11:3389  (JumpServer01)
+uv run ac tunnel JumpServer01 --remote-port 3389
+# 127.0.0.1:53001  ->  198.51.100.11:3389  (JumpServer01)
 ```
+
+Without `--remote-port` it forwards to the node's automation port (5985 here). A
+target that is not SSH needs the bastion logins only, so an open tunnel does not
+prove its WinRM login: `ac probe <host>` shows whether the port answers, and
+`ac connect <host>` proves the login.
 
 **The one thing that stops all of it** is `AllowTcpForwarding no` on a bastion.
 It presents as an unreachable target, so `ac probe` asks the question directly
@@ -328,7 +335,7 @@ server. It asks the machine its own name and refuses to proceed if it disagrees.
 
 Start from [`config/briefs/TEMPLATE.yaml`](config/briefs/TEMPLATE.yaml); the full
 rules are in
-[docs/guides/instructions-guide.md](docs/guides/instructions-guide.md).
+[docs/guides/authoring-guide.md](docs/guides/authoring-guide.md#part-2--task-briefs-and-campaigns).
 
 ## The session window is a prompt
 
@@ -336,15 +343,16 @@ rules are in
 and the prompt always names the machine the next command reaches:
 
 ```
-corp\svc_deploy@win-app01.corp.net [win-target02] >
+corp\svc_deploy@win-app01.corp.example.net [win-target02] >
 operator@bastion-staging.example.net [bastion-staging · FALLBACK] $
 ```
 
 If the last leg fails but a bastion authenticated, the session is **held at that
 hop** rather than thrown away — so you can diagnose from the machine that was
 supposed to reach the target and type `:retry`, at no credential cost. While it
-is a fallback, operations and `ac exec` are refused, because commands there would
-run on the hop rather than the target.
+is a fallback, operations, `ac exec`, `ac upload` and `ac download` are refused,
+because they would act on the hop rather than the target. To copy a file to or
+from the hop on purpose, use `:upload` and `:download` at the prompt.
 
 ## Reporting
 
@@ -400,8 +408,7 @@ logging:
 ```
 
 The default is `%LOCALAPPDATA%\access_control\logs`, outside the repository on
-purpose: this project sits in a OneDrive-synced folder and captured server output
-must not be uploaded.
+purpose: captured server output must not end up in a commit or a synced folder.
 
 ## Security considerations
 
@@ -461,8 +468,9 @@ No. That needs stored credentials, which this design does not have. Use a PAM
 product or a vaulted service account for that.
 
 **Is `config/inventory.yaml` safe to commit?**
-Yes — that is the point. It contains topology and identities, never secrets.
-`.gitignore` blocks key material, and audit logs are written outside the repo.
+Not to a public repository. It holds no passwords, but it names your real servers,
+addresses and logins, so `.gitignore` excludes it. Keep it in a private repository
+if your team shares it. Audit logs are written outside the repository.
 
 **Can Claude see my password?**
 No. Prompting happens on a TTY or in a Windows dialog; no CLI command and no

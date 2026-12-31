@@ -129,8 +129,8 @@ means adding `do_<name>` to `SessionServer` — the dispatcher finds it.
 | `run_operation` | `operation_id`, `params`, `confirmed`, `dry_run`, `only_steps`, `start_at`, `agent_caller` | `OperationOutcome.to_dict()` | `ac run`, `ac brief run`, campaigns |
 | `run_command` | `command`, `shell`, `confirmed`, `timeout_s`, `agent_caller` | `ExecResult.to_dict()` | `ac exec` |
 | `fetch_log` | `path`, `tail` | `ExecResult.to_dict()` | `ac logs` |
-| `upload` | `local_path`, `remote_path` | `{uploaded}` | `ac upload` |
-| `download` | `remote_path`, `local_path` | `{downloaded}` | `ac download` |
+| `upload` | `local_path`, `remote_path`, `agent_caller` | `{uploaded}` | `ac upload` |
+| `download` | `remote_path`, `local_path`, `agent_caller` | `{downloaded}` | `ac download` |
 | `open_tunnel` | `dest_host`, `dest_port`, `purpose`, `local_port` | `{tunnel_id, local_host, local_port, dest}` | `ac rdp`, `ac shell`, `ac tunnel` |
 | `close_tunnel` | `tunnel_id` | `{closed}` | same |
 | `credentials_for` | `node_id` | `{node_id, username}` | `ac rdp` (pre-fills the username) |
@@ -141,21 +141,25 @@ means adding `do_<name>` to `SessionServer` — the dispatcher finds it.
 There is no method that returns a secret.
 
 **`agent_caller`** is sent as `true` by a CLI client that finds itself running
-inside an agent harness. It can only make the session stricter: the request is
-handled as an agent's, so `confirmed` is ignored and gated work is held for the
-operator's `:approve`. There is no method that resolves an approval; that
-happens only at the `ac connect` prompt.
+inside an agent harness, and always by `ac mcp`. It can only make the session stricter: the request is
+handled as an agent's, so `confirmed` is ignored, gated work is held for the
+operator's `:approve`, and `upload` and `download` are refused. There is no method that resolves an approval, and
+none that copies a file to or from the hop a session is held at; both happen only at
+the `ac connect` prompt.
 
 ### The MCP face
 
 `ac mcp <host>` (`src/access_control/mcp_server.py`) exposes the agent-facing
 subset of these methods as MCP tools, for running behind AgentLighthouse's
-proxy — see [../integration/mcp-proxy-config.md](../integration/mcp-proxy-config.md).
+proxy — see [INTEGRATION.md](../INTEGRATION.md#6-an-agent-behind-the-mcp-proxy).
 It is a 1:1 wrapper: `ac_status`, `ac_preflight`, `ac_operations`, `ac_preview`,
-`ac_run_operation`, `ac_run_command`, `ac_fetch_log`. Tunnels,
+`ac_run_operation`, `ac_run_command`, `ac_fetch_log`. Tunnels, `upload`, `download`,
 `credentials_for`, `rdp_launched`, `close` and `reload` are **not** exposed — interactive
 handoff and session lifecycle stay with the human operator — and `confirmed` is
 stripped from every call, so an agent cannot self-approve through this surface.
+`ac_run_operation` and `ac_run_command` always reach the daemon with
+`agent_caller: true`, so their gated work is held for `:approve` even on a
+session opened without `--agent-id`.
 
 Every method that does work calls `session.touch()` first, so activity resets the
 idle timer.
@@ -171,12 +175,12 @@ idle timer.
   "route": "local -> bastion1 (ssh) -> jump1 (winrm) -> win-app01 (nested winrm)",
   "hops": [ … ], "channel": "nested-winrm",
   "degraded": false, "degraded_reason": null,
-  "current_node": "win-app01", "current_address": "corp\\svc_deploy@win-app01.corp.net",
+  "current_node": "win-app01", "current_address": "corp\\svc_deploy@win-app01.corp.example.net",
   "connected": true, "closed": false, "connected_at": 1755000926.8,
   "idle_s": 4.2, "idle_timeout_s": 1800, "expires_in_s": 1796,
   "allowed_operations": ["install-package"], "exec_permitted": false,
   "authenticated_nodes": ["bastion1", "jump1", "win-app01"],
-  "tunnels": [{"local": "127.0.0.1:53001", "to": "10.20.4.11:5985", "active": true}]
+  "tunnels": [{"local": "127.0.0.1:53001", "to": "198.51.100.11:5985", "active": true}]
 }
 ```
 
@@ -247,3 +251,8 @@ Every hop prompts again — through the Windows credential dialog if there is no
 terminal — so it is fine for a one-shot and painful for a twenty-step operation.
 It **disables hop fallback** deliberately: a one-shot command that silently ran
 somewhere other than where it was aimed would be a lie.
+
+With `tunnel_only=True` (`ac rdp` and `ac tunnel`, to a target that is not SSH) it
+authenticates the SSH hops before the target and stops. It carries a forward and
+refuses every command. No descriptor is written for any of these sessions, so no
+client can attach to one.

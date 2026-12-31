@@ -10,7 +10,7 @@ command will reach, because the whole point of a bastion chain is that "where am
 I?" is not obvious, and a session that has fallen back to a hop looks exactly
 like one that has not::
 
-    appuser@10.0.0.29 [app-stg01-bastion] $
+    appuser@192.0.2.29 [bastion1] $
     operator@bastion-staging.example.net [bastion-staging · FALLBACK] $
 
 Commands run through the same audited channel everything else uses, with the
@@ -23,8 +23,10 @@ holding a session -- and, when the target leg failed, for diagnosing the hop.
 from __future__ import annotations
 
 import os
+import posixpath
 import shlex
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from rich.console import Console
 
@@ -44,6 +46,10 @@ Type a command and it runs on the machine named in the prompt.
   :route           the full hop chain, verbatim from inventory.yaml
   :retry           re-attempt the target leg (only when held at a hop)
   :timeout <secs>  per-command timeout (default 300)
+  :upload <local> <remote>
+                   copy a file to the machine named in the prompt
+  :download <remote> <local>
+                   copy a file from it
   :approve         list approvals an agent is waiting on
   :approve <id>    grant one (:deny <id> refuses it) -- receipted, named
   :exit / :quit    close the session and wipe credentials
@@ -51,7 +57,8 @@ Type a command and it runs on the machine named in the prompt.
 Ctrl-C abandons the line you are typing. Ctrl-D closes the session.
 `cd` is remembered between commands on POSIX hosts; nothing else is -- each
 command is its own channel, so shell variables and background jobs do not
-survive.\
+survive. A relative remote path in a copy starts from that folder too. Put
+quotes round a path that contains spaces.\
 """
 
 
@@ -116,7 +123,14 @@ class OperatorShell:
 
     def _meta(self, line: str) -> bool:
         """Handle a ``:`` command.  Returns True when the session should close."""
-        parts = shlex.split(line) if line else [""]
+        # No escape character: a backslash here is part of a Windows path.
+        lexer = shlex.shlex(line, posix=True)
+        lexer.whitespace_split, lexer.escape, lexer.commenters = True, "", ""
+        try:
+            parts = list(lexer) or [""]
+        except ValueError:
+            self.err.print("[yellow]unmatched quote in that line; nothing was done[/yellow]")
+            return False
         name, args = parts[0].lower(), parts[1:]
 
         if name in ("exit", "quit", "q"):
@@ -137,6 +151,10 @@ class OperatorShell:
             self._resolve_approval(args, "allow")
         elif name == "deny":
             self._resolve_approval(args, "deny")
+        elif name == "upload":
+            self._upload(args)
+        elif name == "download":
+            self._download(args)
         else:
             self.err.print(f"[yellow]unknown prompt command ':{name}' -- try :help[/yellow]")
         return False
@@ -203,19 +221,27 @@ class OperatorShell:
         self.timeout_s = value
         self.console.print(f"  timeout   {self.timeout_s}s")
 
+    # -- what only a person may do ----------------------------------------
+
+    def _human_only(self, refused: str) -> bool:
+        """Is a person holding this prompt?  Says what is refused when not.
+
+        An approval by the wrong hand: `ac connect` was started inside an agent
+        harness, so whatever types here may be the agent, resolving the request
+        its own gated run filed.
+        """
+        if not getattr(self.session, "agent_held_prompt", False):
+            return True
+        self.err.print(
+            f"[red]this prompt was started inside an agent harness; {refused} from "
+            f"it. Open the session from your own terminal.[/red]"
+        )
+        return False
+
     # -- approvals (D3: the human at this prompt is usually the approver) ---
 
     def _resolve_approval(self, args: list[str], decision: str) -> None:
-        if getattr(self.session, "agent_held_prompt", False):
-            # R-01 through the side door: an agent holding this prompt must
-            # not resolve the request its own gated run filed. `ac connect`
-            # was started inside an agent harness, so this prompt is not a
-            # human surface; open the session from your own terminal.
-            self.err.print(
-                "[red]this prompt was started inside an agent harness; approvals "
-                "cannot be resolved from it. Open the session from your own "
-                "terminal.[/red]"
-            )
+        if not self._human_only("approvals cannot be resolved"):
             return
         gatekeeper = getattr(self.session, "gatekeeper", None)
         if gatekeeper is None or not hasattr(gatekeeper, "pending_approvals"):
@@ -265,6 +291,50 @@ class OperatorShell:
                 f"[red]could not resolve {request_id}[/red] -- unknown, already "
                 f"resolved, or lapsed (a lapsed request is a denial and stays one)"
             )
+
+    # -- copying a file ---------------------------------------------------
+
+    def _upload(self, args: list[str]) -> None:
+        if not self._human_only("files cannot be copied"):
+            return
+        if len(args) != 2:
+            self.err.print("[yellow]usage: :upload <local file> <remote path>[/yellow]")
+            return
+        local, remote = str(Path(args[0]).resolve()), self._remote_path(args[1])
+        done = f"uploaded to {self.session.current_node.id}: {remote}"
+        self._copy(self.session.upload, local, remote, done)
+
+    def _download(self, args: list[str]) -> None:
+        if not self._human_only("files cannot be copied"):
+            return
+        if len(args) != 2:
+            self.err.print("[yellow]usage: :download <remote file> <local path>[/yellow]")
+            return
+        remote, local = self._remote_path(args[0]), str(Path(args[1]).resolve())
+        done = f"downloaded from {self.session.current_node.id}: {local}"
+        self._copy(self.session.fetch, remote, local, done)
+
+    def _copy(self, copy: Callable[..., None], source: str, destination: str, done: str) -> None:
+        """Run one copy.  Nothing that stops it may take the session down too."""
+        # markup=False throughout: a path may contain square brackets.
+        try:
+            copy(source, destination, allow_degraded=True)
+        except AccessControlError as exc:
+            self.err.print(str(exc), style="red", markup=False)
+        except KeyboardInterrupt:
+            self.err.print(
+                f"^C -- copy stopped. A partial file may remain at {destination}",
+                style="yellow",
+                markup=False,
+            )
+        else:
+            self.console.print(done, markup=False, highlight=False)
+
+    def _remote_path(self, path: str) -> str:
+        """SFTP starts in the login folder; a relative path means the prompt's."""
+        if self.cwd is None or self.session.current_node.is_windows:
+            return path
+        return posixpath.join(self.cwd, path)
 
     # -- running a command ------------------------------------------------
 

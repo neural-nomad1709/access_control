@@ -418,7 +418,7 @@ class NestedWinRMChannel:
 
     The jump server is already driven over PSRP; this runs ``Invoke-Command`` on
     it, pointed at the next machine, with credentials supplied as parameters.
-    That is the "Jump Server → Target Server" leg from PLAN.md, with a channel
+    That is the "Jump Server → Target Server" leg, with a channel
     that returns real output instead of a screenshot.
     """
 

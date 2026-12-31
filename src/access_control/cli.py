@@ -9,6 +9,7 @@ credential.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import threading
@@ -27,6 +28,7 @@ from .audit import list_sessions, load_session, record_rdp_launch
 from .brief import load_brief, validate_brief
 from .campaign import load_campaign, plan_campaign, run_campaign
 from .config import load_all, load_inventory, load_operations
+from .context import LoggingConfig
 from .credentials import (
     TerminalPrompter,
     WindowsCredUIPrompter,
@@ -46,7 +48,7 @@ from .errors import AccessControlError, RouteError
 from .gatekeeper import LocalGatekeeper
 from .logging_setup import install_quiet_logging, record_unexpected
 from .operator_shell import run_operator_shell
-from .paths import config_dir, log_dir, session_dir
+from .paths import config_dir, session_dir
 from .probe import probe_route, summarise
 from .route import Route, plan_hop_route, plan_route
 from .transport.interactive import launch_rdp, launch_ssh_shell
@@ -162,7 +164,7 @@ def doctor() -> None:
                 from .transport.ssh import looks_like_putty_key
 
                 if looks_like_putty_key(key_file):
-                    row(f"key {hop_id}", False, f"{key_file} is a PuTTY .ppk -- see docs/runbook.md")
+                    row(f"key {hop_id}", False, f"{key_file} is a PuTTY .ppk -- see docs/guides/runbook.md")
                 else:
                     row(f"key {hop_id}", True, str(key_file))
             else:
@@ -189,7 +191,8 @@ def doctor() -> None:
 
     row("mstsc (RDP)", shutil.which("mstsc") is not None, shutil.which("mstsc") or "not found")
     row("ssh client", shutil.which("ssh") is not None, shutil.which("ssh") or "not found")
-    row("audit log dir", True, str(log_dir()))
+    logging_config = inventory.logging if inventory is not None else LoggingConfig()
+    row("audit log dir", True, str(logging_config.directory()))
     row("session dir", True, str(session_dir()))
 
     live = list_descriptors()
@@ -301,15 +304,12 @@ def routes(
         if json_out:
             _emit(
                 {
-                    "declared_via": "routes" if inventory.routes_declared else "path shorthand",
                     "entry_points": inventory.graph.entry_points(),
                     "edges": rows,
                 },
                 True,
             )
             return
-        source = "explicit routes:" if inventory.routes_declared else "compiled from path:"
-        console.print(f"[dim]connectivity {source}[/dim]\n")
         table = Table(show_header=True, header_style="bold")
         for column in ("source", "target", "automation", "interactive", "domain"):
             table.add_column(column, overflow="fold")
@@ -1281,11 +1281,18 @@ def upload_file(
     local: Path = typer.Argument(..., help="Local file"),
     remote: str = typer.Argument(..., help="Destination path on the host"),
 ) -> None:
-    """Copy a local file to a host."""
+    """Copy a local file to a host.
+
+    For a person only: an agent is refused. Refused as well while the session is
+    held at a hop; to copy to the hop itself, use :upload in the `ac connect`
+    window.
+    """
     if not local.exists():
         _fail(f"local file not found: {local}")
     client = _client_or_fail(host)
-    result = client.call("upload", local_path=str(local.resolve()), remote_path=remote)
+    result = client.call(
+        "upload", local_path=str(local.resolve()), remote_path=remote, **caller_marker()
+    )
     console.print(f"[green]uploaded[/green] -> {result.get('uploaded')}")
 
 
@@ -1295,9 +1302,16 @@ def download_file(
     remote: str = typer.Argument(..., help="Path on the host"),
     local: Path = typer.Argument(..., help="Local destination"),
 ) -> None:
-    """Copy a file from a host to this machine."""
+    """Copy a file from a host to this machine.
+
+    For a person only: an agent is refused. Refused as well while the session is
+    held at a hop; to copy from the hop itself, use :download in the `ac connect`
+    window.
+    """
     client = _client_or_fail(host)
-    result = client.call("download", remote_path=remote, local_path=str(local.resolve()))
+    result = client.call(
+        "download", remote_path=remote, local_path=str(local.resolve()), **caller_marker()
+    )
     console.print(f"[green]downloaded[/green] -> {result.get('downloaded')}")
 
 
@@ -1318,6 +1332,11 @@ def rdp(
     full_screen: bool = typer.Option(False, "--full-screen"),
 ) -> None:
     """Open an interactive RDP session through the bastion chain.
+
+    With no live session it asks for the SSH bastion logins only. The target is
+    not logged in to and needs no WinRM: Windows asks for its password itself,
+    for the account named in inventory.yaml. A host with "automation: ssh" is
+    the exception: it is logged in to over SSH, and the forward starts there.
 
     Use this when something genuinely needs a GUI, or to bootstrap a host where
     WinRM is off: log in once and run  Enable-PSRemoting -Force.
@@ -1343,6 +1362,13 @@ def rdp(
             f"'{node}' is declared as a pre-established forward at "
             f"{dest_host}:{dest_port}; connecting to it directly."
         )
+    else:
+        leg, origin = route.final_leg, route.tunnel_origin
+        if origin is not None and origin.id != leg.source:
+            console.print(
+                f"The forward to {dest_host}:{dest_port} is opened from '{origin.id}', using "
+                f"the address declared as seen from '{leg.source}'."
+            )
 
     client = attach(node)
     if client is not None:
@@ -1355,7 +1381,7 @@ def rdp(
 
         if forwarded:
             _run_rdp(
-                f"{dest_host}:{dest_port}", node, username or target.user,
+                f"{dest_host}:{dest_port}", node, username or target.qualified_user,
                 stage_credentials, full_screen, record=record_in_session,
             )
             return
@@ -1365,7 +1391,7 @@ def rdp(
         _run_rdp(
             f"127.0.0.1:{tunnel['local_port']}",
             node,
-            username or target.user,
+            username or target.qualified_user,
             stage_credentials,
             full_screen,
             record=record_in_session,
@@ -1378,22 +1404,25 @@ def rdp(
         # gets a trail of its own.
         _identity, audit = build_audit(inventory, node)
         _run_rdp(
-            f"{dest_host}:{dest_port}", node, target.user, stage_credentials, full_screen,
+            f"{dest_host}:{dest_port}", node, target.qualified_user, stage_credentials, full_screen,
             record=lambda endpoint, user, staged: record_rdp_launch(
                 audit, node, endpoint, user, staged
             ),
         )
         return
 
-    # No session: build a temporary one just to carry the tunnel.
+    # No session: build a temporary one just to carry the tunnel. It starts at the
+    # target only when that is SSH, the rule `tunnel` below follows too.
     console.print(f"No live session for '{node}'; opening a temporary one for the tunnel.")
     console.print(f"route: {route.describe()}")
-    with EphemeralSession(node, inventory=inventory) as session:
+    with EphemeralSession(
+        node, inventory=inventory, tunnel_only=not route.final_leg.is_ssh
+    ) as session:
         tunnel = session.open_tunnel(dest_host, dest_port, purpose=f"rdp:{node}")
         _run_rdp(
             tunnel.endpoint,
             node,
-            target.user,
+            target.qualified_user,
             stage_credentials,
             full_screen,
             record=lambda endpoint, user, staged: record_rdp_launch(
@@ -1429,9 +1458,9 @@ def _interactive_destination(
             f"'{node}' is declared as a pre-established forward for "
             f"{leg.endpoint.protocol} at {leg.endpoint.hostname}:{leg.endpoint.port}, "
             f"and there is no forward for {protocol}.\n"
-            f"Declare the {protocol} forward on that route as well, or remove "
-            f"'preestablished' and give the address as seen from {leg.source} so the "
-            f"tunnel can be built here."
+            f"Declare the {protocol} forward on that leg as well, or set "
+            f"'preestablished: false' on its via: block and give the address as seen "
+            f"from {leg.source} so the tunnel can be built here."
         )
     return leg.endpoint.hostname, default_port, False
 
@@ -1513,6 +1542,10 @@ def tunnel(
     uses. Point mRemoteNG, mstsc, a database client or a browser at the local
     port it prints. Ctrl-C closes it.
 
+    With no live session, a target that is not SSH needs the SSH bastion logins
+    only, so an open tunnel says nothing about its WinRM. `ac probe` shows if
+    the WinRM port answers; `ac connect` proves the login.
+
     Use this when you want the tunnel without the rest of the tooling -- it is
     the same mechanism `ac connect` uses internally, just exposed.
     """
@@ -1535,8 +1568,9 @@ def tunnel(
             f"'{node}' is declared as a pre-established forward at "
             f"{leg.endpoint.hostname}:{leg.endpoint.port}, so there is nothing for this "
             f"command to build.\n"
-            f"Either use that endpoint directly, or remove 'preestablished' from the route "
-            f"and give the address as seen from {leg.source} so the tunnel can be built here."
+            f"Either use that endpoint directly, or set 'preestablished: false' on its "
+            f"via: block and give the address as seen from {leg.source} so the tunnel can "
+            f"be built here."
         )
         return
 
@@ -1551,7 +1585,11 @@ def tunnel(
         return
 
     console.print(f"Opening a session to carry the tunnel ({route.describe()}) ...")
-    with EphemeralSession(node, inventory=inventory) as session:
+    # An SSH target anchors the tunnel at itself, so it is authenticated too; the
+    # way to any other target ends at the last SSH hop.
+    with EphemeralSession(
+        node, inventory=inventory, tunnel_only=not leg.is_ssh
+    ) as session:
         forward = session.open_tunnel(
             leg.endpoint.hostname, dest_port, purpose=f"manual:{node}", local_port=port
         )
@@ -1625,6 +1663,23 @@ def shell(node: str = typer.Argument(..., help="Host or hop id")) -> None:
 # --------------------------------------------------------------------------
 
 
+def _trail_dir() -> Path:
+    """The folder sessions write their trails to.
+
+    A broken inventory must not hide the trails: they matter most when something
+    has gone wrong. Only a ``logging.path`` in it is lost, and that is said.
+    """
+    try:
+        return load_inventory().logging.directory()
+    except AccessControlError:
+        directory = LoggingConfig().directory()
+        err.print(
+            "[yellow]warning:[/yellow] the inventory could not be read, so any "
+            f"logging.path in it is ignored. Looking in {directory}"
+        )
+        return directory
+
+
 @app.command()
 def audit(
     session_id: Optional[str] = typer.Argument(None, help="Session id; omit to list recent ones"),
@@ -1632,13 +1687,14 @@ def audit(
     json_out: bool = typer.Option(False, "--json", help="Emit JSON"),
 ) -> None:
     """Inspect the audit trail."""
+    directory = _trail_dir()
     if session_id is None:
-        sessions = list_sessions(limit=limit)
+        sessions = list_sessions(directory, limit=limit)
         if json_out:
             _emit(sessions, True)
             return
         if not sessions:
-            console.print(f"No sessions recorded yet under {log_dir()}")
+            console.print(f"No sessions recorded yet under {directory}")
             return
         table = Table(show_header=True, header_style="bold")
         for column in ("session", "started", "host", "agent", "status", "steps"):
@@ -1655,9 +1711,9 @@ def audit(
         console.print(table)
         return
 
-    records = load_session(session_id)
+    records = load_session(session_id, directory)
     if not records:
-        _fail(f"no audit trail for session '{session_id}' under {log_dir()}")
+        _fail(f"no audit trail for session '{session_id}' under {directory}")
     if json_out:
         _emit(records, True)
         return
@@ -1670,7 +1726,7 @@ def audit(
 
 @app.command()
 def timeline(
-    session_id: str = typer.Argument(..., help="Session trace id (see `ac audit`)"),
+    session_id: str = typer.Argument(..., help="Session id (see `ac audit`)"),
     json_out: bool = typer.Option(False, "--json", help="Emit JSON"),
 ) -> None:
     """Show a session's execution trace: what happened, in order, with timings.
@@ -1678,9 +1734,10 @@ def timeline(
     The fastest way to answer "how far did it get, and where did it slow down"
     after a failure.
     """
-    records = load_session(session_id)
+    directory = _trail_dir()
+    records = load_session(session_id, directory)
     if not records:
-        _fail(f"no audit trail for session '{session_id}' under {log_dir()}")
+        _fail(f"no audit trail for session '{session_id}' under {directory}")
 
     # Same precedence as AuditLog.timeline(); `detail` is what the action itself
     # chose to surface, so it wins over the fallbacks.
@@ -1823,14 +1880,56 @@ def _soften_console_encoding() -> None:
             pass
 
 
+class _StdoutGuard:
+    """``sys.stdout``, reporting a reader that went away as ``BrokenPipeError``.
+
+    A reader that stops early (``ac ops | Select-Object -First 3``) closes the
+    pipe. POSIX reports the next write as ``BrokenPipeError``; Windows reports
+    it as ``OSError`` errno 22, which looks like any other failure. Translating
+    at the stream pins the error to stdout, so an errno 22 from anywhere else is
+    still treated as a real fault.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        try:
+            return self._stream.write(text)
+        except OSError as exc:
+            raise BrokenPipeError(exc.errno, "the reader of ac's output went away") from exc
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except OSError as exc:
+            raise BrokenPipeError(exc.errno, "the reader of ac's output went away") from exc
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _quiet_stdout_after_broken_pipe() -> None:
+    """Point stdout at devnull so the interpreter's final flush cannot fail
+    again (the remedy the Python docs give for SIGPIPE)."""
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, sys.__stdout__.fileno())
+
+
 def main() -> None:
     # Before anything can open a socket: otherwise Paramiko's logging falls
     # through to logging.lastResort and prints protocol chatter to stderr, in
     # the middle of whatever prompt is on screen.
     install_quiet_logging()
     _soften_console_encoding()
+    sys.stdout = _StdoutGuard(sys.stdout)
     try:
         app()
+    except BrokenPipeError:
+        # The reader stopped early. Nothing is wrong and nobody is listening,
+        # so no message: stderr is often the same closed pipe.
+        _quiet_stdout_after_broken_pipe()
+        raise SystemExit(1) from None
     except AccessControlError as exc:
         err.print(f"[bold red]error:[/bold red] {exc}")
         raise SystemExit(1) from exc

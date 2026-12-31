@@ -21,7 +21,7 @@ Three shapes are supported:
 
 Every leg carries the :class:`~.routegraph.Endpoint` declared for it, so an
 address that differs by vantage point -- ``localhost:44001`` on the operator's
-machine, ``10.20.4.11:3389`` from the bastion -- is honoured rather than assumed.
+machine, ``198.51.100.11:3389`` from the bastion -- is honoured rather than assumed.
 """
 
 from __future__ import annotations
@@ -272,11 +272,10 @@ def plan_hop_route(inventory: Inventory, node_id: str) -> Route:
         interactive=hop.interactive,
         description=hop.description,
         tags=hop.tags,
-        vars={**hop.vars, "allow_direct": True},
+        vars=hop.vars,
         domain=hop.domain,
         context=hop.context,
         role=hop.role,
-        path=tuple(resolved.hops),
     )
 
     # Intermediate legs still have to be traversable; only the final one is

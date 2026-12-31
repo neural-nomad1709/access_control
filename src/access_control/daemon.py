@@ -9,8 +9,7 @@ The shape that falls out of the credential rule:
 
 * ``ac connect`` runs **in the operator's own terminal**, in the foreground.
   That is the only place a ``getpass`` prompt can appear, so that is where the
-  passwords are typed.  The window stays open for the life of the task, which is
-  also what PLAN.md asks for.
+  passwords are typed.  The window stays open for the life of the task.
 * ``ac run``/``ac exec`` are thin clients.  They attach to that session by host
   id and never see a credential.
 
@@ -18,7 +17,7 @@ Access control on the socket: it binds to ``127.0.0.1`` only, and every request
 must carry a random per-session token that is written to a descriptor file under
 ``%LOCALAPPDATA%`` (a per-user directory).  Any process running as this user
 could read that file -- this is a convenience boundary, not a privilege one, and
-it is documented as such in docs/design.md.
+it is documented as such in docs/SECURITY.md.
 """
 
 from __future__ import annotations
@@ -44,7 +43,7 @@ from .logging_setup import set_library_log_level
 from .paths import ensure_dir, session_dir
 from .preflight import run_preflight
 from .route import plan_route
-from .session import Session
+from .session import Session, copy_ends
 from .transport.tunnel import LocalTunnel
 
 PROTOCOL_VERSION = 1
@@ -303,7 +302,7 @@ class SessionServer:
 
     def _watchdog(self) -> None:
         """Close the session once it is idle past its timeout or past its
-        absolute lifetime ceiling (F-04)."""
+        absolute lifetime ceiling."""
         while not self._stop.wait(WATCHDOG_INTERVAL_S):
             if self.session.expired:
                 if self.session.audit:
@@ -506,31 +505,40 @@ class SessionServer:
         self.session.touch()
         return self.engine.fetch_log(path, int(tail)).to_dict()
 
-    def do_upload(self, local_path: str, remote_path: str) -> dict[str, Any]:
-        self.session.touch()
-        self.session.upload(local_path, remote_path)
+    def _refuse_agent_copy(
+        self, agent_caller: bool, action: str, local_path: str, remote_path: str
+    ) -> None:
+        """Moving files on or off a server is the operator's job, never an agent's."""
+        if not (agent_caller or getattr(self.session, "agent_attached", False)):
+            return
+        host_id = self.session.host_id
         if self.session.audit:
             self.session.audit.action(
-                "FILE_UPLOAD",
-                target=self.session.host_id,
-                detail=f"{local_path} -> {remote_path}",
-                local=local_path,
-                remote=remote_path,
+                action,
+                result="BLOCKED",
+                reason="requested by an agent",
+                **copy_ends(action, host_id, local_path, remote_path),
             )
+        raise AccessControlError(
+            f"an agent may not copy files to or from '{host_id}'. The operator can, with "
+            f":upload or :download in the `ac connect` window. To read a log, use:\n"
+            f"    uv run ac logs {host_id} --path <file>"
+        )
+
+    def do_upload(
+        self, local_path: str, remote_path: str, agent_caller: bool = False
+    ) -> dict[str, Any]:
+        self.session.touch()
+        self._refuse_agent_copy(agent_caller, "FILE_UPLOAD", local_path, remote_path)
+        self.session.upload(local_path, remote_path)
         return {"uploaded": remote_path}
 
-    def do_download(self, remote_path: str, local_path: str) -> dict[str, Any]:
+    def do_download(
+        self, remote_path: str, local_path: str, agent_caller: bool = False
+    ) -> dict[str, Any]:
         self.session.touch()
+        self._refuse_agent_copy(agent_caller, "FILE_DOWNLOAD", local_path, remote_path)
         self.session.fetch(remote_path, local_path)
-        if self.session.audit:
-            self.session.audit.action(
-                "FILE_DOWNLOAD",
-                source=self.session.host_id,
-                target="local",
-                detail=f"{remote_path} -> {local_path}",
-                local=local_path,
-                remote=remote_path,
-            )
         return {"downloaded": local_path}
 
     def do_open_tunnel(
@@ -654,6 +662,7 @@ def build_session(
     agent_id: str | None = None,
     prompter_name: str | None = None,
     fallback_to_hop: bool = True,
+    tunnel_only: bool = False,
     gatekeeper: "Gatekeeper | None" = None,
 ) -> Session:
     """Construct (but do not connect) a session for ``host_id``.
@@ -700,6 +709,7 @@ def build_session(
         allowed_operations=allowed_operations,
         allow_exec=allow_exec,
         fallback_to_hop=fallback_to_hop,
+        tunnel_only=tunnel_only,
     )
     if idle_timeout_s is not None:
         session.idle_timeout_s = idle_timeout_s

@@ -69,8 +69,8 @@ name that is missing here.
 
 | Event | Action | Emitted by | Key fields |
 |---|---|---|---|
-| `session.open` | `SESSION_START` | `Session.connect` | `route`, `hops[]` (id, role, source, address, channel, preestablished, context, domain), `allowed_operations[]`, `exec_permitted`, `client_host`, `client_os`, `pid`, `detail` (= route) |
-| `session.degraded` | — | `Session._degrade_to_hop` | `held_at`, `reason`, `note` |
+| `session.open` | `SESSION_START` | `Session.connect` | `route`, `hops[]` (id, role, source, address, channel, preestablished, context, domain), `allowed_operations[]`, `exec_permitted`, `tunnel_only` (`true` when the session only carries a forward and stops at the last SSH hop: `ac rdp` or `ac tunnel`, to a target that is not SSH), `client_host`, `client_os`, `pid`, `detail` (= route) |
+| `session.degraded` | — | `Session._degrade_to_hop` | `held_at`, `reason`, `note`. Not emitted for a `tunnel_only` session, where nothing failed |
 | `session.recovered` | — | `Session.retry_target` | `host_id` |
 | `session.idle_timeout` | — | `SessionServer._watchdog` | `idle_s`, `lifetime_s` |
 | `session.lifetime_timeout` | — | `SessionServer._watchdog`, when `--max-lifetime` is reached | `idle_s`, `lifetime_s` |
@@ -122,8 +122,14 @@ name that is missing here.
 
 | Event | Action | Emitted by | Key fields |
 |---|---|---|---|
-| `file.upload` | `FILE_UPLOAD` | `SessionServer.do_upload` | `detail` (`local -> remote`), `local`, `remote` |
-| `file.download` | `FILE_DOWNLOAD` | `SessionServer.do_download` | `detail` (`remote -> local`), `local`, `remote` |
+| `file.upload` | `FILE_UPLOAD` | `Session._copy` | `source: local`, `target` (the machine the file went to), `detail` (`local -> remote`), `local`, `remote`, `degraded`; `reason` when it failed |
+| `file.download` | `FILE_DOWNLOAD` | `Session._copy` | `source` (the machine the file came from), `target: local`, `detail` (`remote -> local`), `local`, `remote`, `degraded`; `reason` when it failed |
+| `file.upload`, `file.download` | the same | `SessionServer._refuse_agent_copy` | An agent's request, refused: `result: BLOCKED`, `reason`, and the ends and paths it asked for |
+
+`degraded: true` means the copy was to or from the hop the session was held at, made
+on purpose with `:upload` or `:download`. `host_id` still names the session's target.
+A failed or cancelled copy has `result: FAILURE`. A copy refused because the session
+is held is not recorded: nothing was attempted.
 
 ### Errors
 
@@ -144,9 +150,9 @@ audit records: the operator gets one clean line and the traceback is appended to
 {"timestamp":"2026-08-12T09:15:21.400+00:00","seq":2,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"hop.auth","host_id":"win-app01","hop_id":"bastion1","method":"publickey","username":"operator"}
 {"timestamp":"2026-08-12T09:15:23.900+00:00","seq":3,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"hop.auth","host_id":"win-app01","hop_id":"bastion1","method":"password","username":"operator"}
 {"timestamp":"2026-08-12T09:15:24.000+00:00","seq":4,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"ssh.connect","host_id":"win-app01","action":"SSH_CONNECT","source":"local","target":"bastion1","result":"SUCCESS","hop_id":"bastion1","endpoint":"bastion1.example.net:2222","channel":"ssh","username":"operator","auth_methods":["publickey","password"],"host_key":"known","preestablished":false,"duration_s":3.9}
-{"timestamp":"2026-08-12T09:15:24.200+00:00","seq":5,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"tunnel.open","host_id":"win-app01","hop_id":"bastion1","target":"10.20.4.11:5985","local_port":53001,"purpose":"winrm:jump1"}
+{"timestamp":"2026-08-12T09:15:24.200+00:00","seq":5,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"tunnel.open","host_id":"win-app01","hop_id":"bastion1","target":"198.51.100.11:5985","local_port":53001,"purpose":"winrm:jump1"}
 {"timestamp":"2026-08-12T09:15:24.210+00:00","seq":6,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"winrm.ntlm_provider","host_id":"win-app01","hop_id":"jump1","provider":"sspi","configured":"auto"}
-{"timestamp":"2026-08-12T09:15:26.800+00:00","seq":7,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"winrm.connect","host_id":"win-app01","action":"WINRM_CONNECT","source":"bastion1","target":"jump1","result":"SUCCESS","endpoint":"10.20.4.11:5985","channel":"winrm","username":"corp\\jmpuser","domain":"corp","duration_s":2.5}
+{"timestamp":"2026-08-12T09:15:26.800+00:00","seq":7,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"winrm.connect","host_id":"win-app01","action":"WINRM_CONNECT","source":"bastion1","target":"jump1","result":"SUCCESS","endpoint":"198.51.100.11:5985","channel":"winrm","username":"corp\\jmpuser","domain":"corp","duration_s":2.5}
 {"timestamp":"2026-08-12T09:15:41.000+00:00","seq":11,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"permission","host_id":"win-app01","action":"PERMISSION_REQUEST","source":"local","target":"win-app01","result":"BLOCKED","operation_id":"install-package","gated":true,"confirmed":false,"granted":false,"detail":"install-package awaiting operator approval"}
 {"timestamp":"2026-08-12T09:16:05.300+00:00","seq":15,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"step.end","host_id":"win-app01","action":"SCRIPT_EXECUTE","source":"local","target":"win-app01","result":"FAILURE","operation_id":"install-package","step_id":"install","ok":false,"exit_code":1603,"duration_s":22.4,"expectation_reason":"expected exit code 0, got 1603","stdout_chars":184,"collected":2,"hint":"Generic MSI failure. ...","detail":"install-package/install"}
 {"timestamp":"2026-08-12T09:16:09.100+00:00","seq":17,"agentId":"AGT-20260812-3f9a1c","sessionId":"SES-3f9a1c","event":"collect","host_id":"win-app01","action":"LOG_COLLECT","source":"local","target":"win-app01","result":"SUCCESS","step_id":"install","sources":["C:\\Windows\\Temp\\MSI*.LOG","eventlog:Application"],"exit_code":1603,"detail":"2 source(s) after install"}

@@ -213,7 +213,7 @@ def check_identity(session: Session, expected: str | None = None) -> CheckResult
 
     ``expected`` is matched case-insensitively against the reported name, and a
     short name matches its own FQDN (``WIN-TARGET02`` matches
-    ``win-target02.corp.net``), because the two are used interchangeably in most
+    ``win-target02.corp.example.net``), because the two are used interchangeably in most
     inventories.
     """
     started = time.monotonic()

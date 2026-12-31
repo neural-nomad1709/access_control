@@ -189,20 +189,24 @@ class LoggingConfig:
             level=level,
         )
 
-    def resolve_directory(self) -> Path:
-        """The directory to write to.
+    def directory(self) -> Path:
+        """Where the audit trail lives, for reading it as well as writing it.
 
         Precedence: ``AC_LOG_DIR`` env override, then the configured path, then
         the per-user default outside the repository.
         """
         override = os.environ.get("AC_LOG_DIR")
         if override:
-            return ensure_dir(Path(override).expanduser())
+            return Path(override).expanduser()
         if self.path is not None:
-            return ensure_dir(self.path)
+            return self.path
         from .paths import log_dir
 
-        return ensure_dir(log_dir())
+        return log_dir()
+
+    def resolve_directory(self) -> Path:
+        """The directory to write to, created if it is missing."""
+        return ensure_dir(self.directory())
 
     def prune(self, directory: Path | None = None) -> list[str]:
         """Delete trails older than ``retention_days``.  Returns what was removed.
@@ -270,7 +274,7 @@ def embedded_domain(username: str | None) -> str | None:
 def bare_username(username: str | None) -> str | None:
     """The username with any carried domain stripped off.
 
-    ``CORP\\me`` and ``me@corp.net`` both yield ``me`` -- the halves sit on
+    ``CORP\\me`` and ``me@corp.example.net`` both yield ``me`` -- the halves sit on
     opposite sides of the separator in the two forms, which is why this is not a
     plain split.
     """
@@ -291,7 +295,7 @@ def qualify_username(username: str | None, domain: str | None) -> str | None:
     Windows authentication against a domain-joined host fails with a bare
     username, and the failure looks like a wrong password rather than a wrong
     identity -- which sends people resetting credentials that were fine. If the
-    username already carries a domain (``CORP\\me`` or ``me@corp.net``) it is
+    username already carries a domain (``CORP\\me`` or ``me@corp.example.net``) it is
     left alone.
     """
     if not username:

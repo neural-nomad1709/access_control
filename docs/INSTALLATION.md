@@ -76,8 +76,9 @@ cd access_control
 ```
 
 If you were handed a folder rather than a clone, that is fine — nothing here
-requires git. Note that `config/inventory.yaml` is **deliberately not
-gitignored**: it holds topology and no secrets, and sharing it is the point.
+requires git. `config/inventory.yaml` is **gitignored on purpose**: it holds no
+passwords, but it names your real servers and logins. Share it only through a
+private repository.
 
 ---
 
@@ -100,7 +101,7 @@ This creates `.venv/` and installs from the locked `uv.lock`.
 | `rich>=13.0` | Terminal rendering |
 | `pywin32>=306` | Windows credential dialog — **Windows only**, skipped elsewhere |
 | `pytest`, `pytest-cov` | The `dev` extra: test suite |
-| `agentlighthouse-*` | **Not installed.** Only the integrated mode uses them: [integration/README.md](integration/README.md) |
+| `agentlighthouse-*` | **Not installed.** Only the integrated mode uses them: [INTEGRATION.md](INTEGRATION.md) |
 
 `spnego` arrives transitively with `pypsrp` and provides the pure-Python NTLM
 provider.
@@ -113,13 +114,17 @@ A plain venv works too, though `uv run` is what every example in the docs uses:
 python -m venv .venv
 .venv\Scripts\activate
 pip install -e ".[dev]"
-ac doctor
+ac.exe doctor
 ```
+
+In PowerShell, type `ac.exe`, not bare `ac`. PowerShell ships `ac` as a built-in
+alias for `Add-Content`, so `ac doctor` fails with "missing mandatory parameters:
+Value". `uv run ac …` is unaffected, and so are cmd.exe and Git Bash.
 
 This install is the standalone product. It contains no AgentLighthouse package
 and does not need an AgentLighthouse checkout on the machine. Running integrated
 with AgentLighthouse uses different commands, documented separately in
-[integration/README.md](integration/README.md).
+[INTEGRATION.md](INTEGRATION.md).
 
 ---
 
@@ -168,7 +173,7 @@ hosts:
     auth: {method: password}
     via:
       from: bastion1                # address AS SEEN FROM bastion1
-      hostname: 10.20.4.20
+      hostname: 198.51.100.20
       port: 22
       protocol: ssh
 ```
@@ -258,7 +263,7 @@ uv run ac disconnect <host>
 ## 8. Run the test suite
 
 ```powershell
-uv run pytest                                            # 516 passed, 3 skipped; fully offline
+uv run pytest                                            # 681 passed, 3 skipped; fully offline
 uv run pytest -q tests/test_e2e.py                       # the two end-to-end loops
 uv run pytest --cov=access_control --cov-report=term-missing
 ```
@@ -267,7 +272,7 @@ Every test runs offline — the SSH layer is exercised against a real Paramiko S
 server started in-process, not a mock. See [guides/testing.md](guides/testing.md).
 
 The 3 skipped are the AgentLighthouse integration tests, which run only in the
-integrated mode ([integration/README.md](integration/README.md#4-tests-that-need-the-integration)).
+integrated mode ([INTEGRATION.md](INTEGRATION.md#4-tests-that-need-the-integration)).
 
 ---
 
@@ -318,10 +323,9 @@ uv python install 3.12
 
 ### The repository is inside OneDrive (or another sync folder)
 
-That is the case this project was built in, and it is handled: audit logs,
-session descriptors and state are written to `%LOCALAPPDATA%\access_control\`,
-**outside** the repo, so captured server output is never uploaded. Do not
-override `logging.path` to point back inside the repository.
+That is handled: audit logs, session descriptors and state are written to
+`%LOCALAPPDATA%\access_control\`, **outside** the repo, so captured server output is
+never uploaded. Do not override `logging.path` to point back inside the repository.
 
 ---
 
@@ -345,6 +349,6 @@ task was created. Removing the folder removes the tool.
 |---|---|
 | Understand the daily loop | [guides/runbook.md](guides/runbook.md) |
 | Know what every setting does | [CONFIGURATION.md](CONFIGURATION.md) |
-| Add a host or an operation | [guides/operations-guide.md](guides/operations-guide.md) |
+| Add a host or an operation | [guides/authoring-guide.md](guides/authoring-guide.md#part-1--hosts-and-operations) |
 | Run it in production | [OPERATIONS.md](OPERATIONS.md) |
 | Review the security posture | [SECURITY.md](SECURITY.md) |

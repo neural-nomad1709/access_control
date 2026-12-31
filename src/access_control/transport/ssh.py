@@ -8,8 +8,8 @@ used rather than the system ``ssh`` client for three reasons:
   multi-step run has to happen in-process.
 * Per-hop passwords cannot be fed to the system client non-interactively on
   Windows (there is no ``sshpass``).
-* Multi-factor chains (``publickey`` *then* ``password``, per PLAN.md's "we
-  access bastion through key + password") need explicit control over the
+* Multi-factor chains (``publickey`` *then* ``password`` on a
+  bastion) need explicit control over the
   authentication sequence.
 """
 
@@ -18,10 +18,12 @@ from __future__ import annotations
 import os
 import socket
 import time
+from concurrent import futures
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import paramiko
+from paramiko.sftp import CMD_READ
 
 # Not re-exported at paramiko's top level (as of 5.0), and it is the exception
 # that carries the key+password chain: the server accepted the key and is asking
@@ -191,6 +193,25 @@ def verify_host_key(
 # --------------------------------------------------------------------------
 
 
+class _CopyClient(paramiko.SFTPClient):
+    """An SFTP client whose read-ahead thread ends quietly with its channel.
+
+    Paramiko requests the blocks of a download from a thread of its own. When the
+    channel closes under it (``OSError``) or the connection dies (``EOFError``),
+    that thread would print a traceback in the middle of the operator's prompt; the
+    copy itself reports what went wrong.
+    """
+
+    def _async_request(self, fileobj: Any, t: int, *args: Any) -> int:
+        try:
+            return super()._async_request(fileobj, t, *args)
+        except (OSError, EOFError):
+            # Only the read-ahead thread asks for a read on behalf of a file.
+            if t == CMD_READ and isinstance(fileobj, paramiko.SFTPFile):
+                return -1  # nobody is waiting for the reply
+            raise
+
+
 class SSHHop:
     """One authenticated SSH connection, optionally reached through another."""
 
@@ -209,7 +230,6 @@ class SSHHop:
         self.transport = transport
         self.username = username
         self.audit = audit
-        self._sftp: paramiko.SFTPClient | None = None
 
     # -- plumbing ---------------------------------------------------------
 
@@ -237,14 +257,6 @@ class SSHHop:
                 f"{self.node_id}: forward to {dest_host}:{dest_port} was refused by the server."
             )
         return channel
-
-    def sftp(self) -> paramiko.SFTPClient:
-        if self._sftp is None:
-            client = paramiko.SFTPClient.from_transport(self.transport)
-            if client is None:
-                raise ConnectionFailed(f"{self.node_id}: cannot open an SFTP session")
-            self._sftp = client
-        return self._sftp
 
     @property
     def active(self) -> bool:
@@ -346,21 +358,39 @@ class SSHHop:
     # -- file transfer ----------------------------------------------------
 
     def upload(self, local_path: str, remote_path: str) -> None:
-        self.sftp().put(str(local_path), str(remote_path))
+        self._sftp(lambda client: client.put(str(local_path), str(remote_path)))
 
     def fetch(self, remote_path: str, local_path: str) -> None:
         Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-        self.sftp().get(str(remote_path), str(local_path))
+        self._sftp(lambda client: client.get(str(remote_path), str(local_path)))
+
+    def _sftp(self, copy: Callable[[paramiko.SFTPClient], Any]) -> None:
+        """Run one copy on a channel of its own, out of reach of Ctrl-C.
+
+        Of its own, because an SFTP client shared by two threads hands one the
+        other's replies and both wait for ever.
+
+        Ctrl-C is raised in the main thread, wherever it happens to be. Halfway
+        through sending a packet, that breaks the encrypted stream and the server
+        drops the whole connection. So a worker does the copying, and Ctrl-C
+        closes the channel under it.
+        """
+        client = _CopyClient.from_transport(self.transport)
+        if client is None:
+            raise ConnectionFailed(f"{self.node_id}: cannot open an SFTP session")
+        with futures.ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                running = pool.submit(copy, client)
+                # In short waits: on Windows, Ctrl-C does not end a long one.
+                while not running.done():
+                    futures.wait([running], timeout=0.2)
+                running.result()
+            finally:
+                client.close()
 
     # -- teardown ---------------------------------------------------------
 
     def close(self) -> None:
-        if self._sftp is not None:
-            try:
-                self._sftp.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._sftp = None
         try:
             self.transport.close()
         except Exception:  # noqa: BLE001

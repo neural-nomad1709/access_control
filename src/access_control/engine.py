@@ -7,9 +7,8 @@ it hands all of that back as structured data and stops.
 
 It does **not** try to fix anything.  Deciding what a failure means and what to
 do about it is the agent's job, and it has the logs, the exit code and the hint
-to do it with.  That division is what PLAN.md's "read logs on each action and
-take further action to resolve any issues" actually requires: a reliable
-observation layer, not a clever one.
+to do it with.  Reading the logs and acting on them needs
+a reliable observation layer, not a clever one.
 """
 
 from __future__ import annotations
@@ -130,7 +129,7 @@ class OperationOutcome:
     def report_markdown(self) -> str:
         """A shareable end-to-end summary of this run.
 
-        PLAN.md asks for a summary after each operation that the product hands to
+        Every operation ends with a summary that the product hands to
         the user.  It is written for someone who was not watching: what ran,
         where, whether it worked, and -- if it did not -- the evidence and the
         next action, without needing to read the raw audit trail.

@@ -16,7 +16,7 @@ operations:
 
 preflight:
   # Guards against a stale/reused forward pointing the brief at the wrong box.
-  expect_hostname: DEV12044
+  expect_hostname: WIN-TARGET01-DEV
 
 success_criteria:
   - "disk, memory, uptime and failed services reported for the host"

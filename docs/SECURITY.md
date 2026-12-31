@@ -109,7 +109,7 @@ Every hop is prompted **separately** and its credential is stored under that
 node's id. The prompt label is deliberately verbose:
 
 ```
-== CVT SSH bastion [CVT] [operator@bastion-staging.example.net:2222] ==
+== STAGING SSH bastion [STAGING] [operator@bastion-staging.example.net:2222] ==
    user: operator
    password:
 ```
@@ -206,9 +206,13 @@ Two structural properties behave like authorization:
   host cannot hand work to a privileged, credentialed session — the "lethal
   trifecta" failure mode.
 - **A degraded session authorizes nothing.** If the target leg failed and the
-  session is held at a hop, the catalogue returns an empty list and `exec` is
-  refused unless the caller explicitly declares it knows it is on the hop (only
-  the operator's own prompt does).
+  session is held at a hop, the catalogue returns an empty list, and `exec` and
+  file copies are refused unless the caller explicitly declares it knows it is on
+  the hop (only the operator's own prompt does).
+- **An agent never copies files.** `ac upload` and `ac download` are refused when
+  the caller or the session is an agent's, and recorded as `BLOCKED`. `:upload`
+  and `:download` are refused at a prompt started inside an agent harness. What an
+  agent can read or write through `ac exec` is a separate matter.
 
 ### 4.1 The command deny-list
 
@@ -225,7 +229,7 @@ Details that matter:
 - The rules are ordered and **first match wins**, so `BLOCKED` entries precede
   `CONFIRM`.
 - The list applies **uniformly** to catalogue steps, `ac exec`, diagnostic
-  collectors, brief-declared preflight checks, and the operator's own prompt
+  collectors, the custom `checks:` of a brief, and the operator's own prompt
   (where `CONFIRM` is implicitly satisfied by a human typing it, but `BLOCKED`
   still holds).
 - Preflight custom checks must be `ALLOWED` outright — a check that changes state
@@ -275,16 +279,17 @@ nor the target password.
 
 | Artefact | Safe to commit / paste |
 |---|---|
-| `config/inventory.yaml`, `operations.yaml`, briefs, campaigns | **Yes** — topology and intent, no secrets |
+| `config/inventory.yaml` | **No**, not in public. It holds no secrets, but it names your real servers, addresses and logins. Private repository only |
+| Briefs and campaigns about your own servers | Same: they name hosts. Private repository only |
+| `config/operations.yaml` | **Yes**, once you have checked that no operation names a real server or share |
 | Audit trail (`*.jsonl`) and session summary (`*.md`) | Secrets are scrubbed, but they contain **captured server output** — treat as internal |
 | Operation reports (`summary`) | Same: scrubbed of secrets, may contain log excerpts |
 | `transport.log`, `errors.log` | Redacted, but may name hosts and ports. Both roll over at 5 MiB |
 
-`.gitignore` blocks `*.key`, `*.pem`, `*.ppk`, `*.pfx`, `*.p12`, `.env*`,
-`secrets*`, `credentials.json`, `*credentials.y*ml`, `*credentials.txt`,
-`*password*`, `logs/` and `*.jsonl`. (The old blanket `*credential*` also
-matched `src/access_control/credentials.py` and kept a source module out of
-the repository; the patterns above target credential *material* only.)
+`.gitignore` blocks key files, `.env*`, credential files, every inventory except the
+example, audit trails, logs, saved `.rdp` files and internal documents. Each group is
+explained in the file. `tests/test_public_tree.py` fails when a tracked file matches one
+of those rules, or contains an address outside the documentation ranges.
 
 ---
 
@@ -337,7 +342,7 @@ termination still leaves a complete trail up to the last action.
  "agentId": "AGT-20260812-3f9a1c", "sessionId": "SES-3f9a1c",
  "host_id": "linux-app01", "event": "ssh.connect", "action": "SSH_CONNECT",
  "source": "JumpServer01", "target": "linux-app01", "result": "SUCCESS",
- "endpoint": "10.20.4.20:22", "channel": "ssh", "username": "appuser",
+ "endpoint": "198.51.100.20:22", "channel": "ssh", "username": "appuser",
  "auth_methods": ["publickey", "password"], "host_key": "known",
  "context": {"environment": "QA", "owner": "AppOps"}, "duration_s": 0.81}
 ```

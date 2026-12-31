@@ -1,76 +1,110 @@
-# ---------------------------------------------------------------------------
-# NOTE: this repository lives inside a OneDrive-synced folder. Anything that is
-# not ignored here is uploaded to the cloud. Never relax the secret rules below.
-# ---------------------------------------------------------------------------
+# This repository is PUBLIC. A file that is not listed here can be published.
+#
+# These rules do not affect a file that git already tracks: remove such a file
+# with `git rm --cached <file>` as well. tests/test_public_tree.py fails when a
+# tracked file matches a rule, or holds an address that is not an example.
+# Rules for one person's machine belong in .git/info/exclude, never here.
 
-# Secrets and anything that could carry one
+# --- Secrets -----------------------------------------------------------------
+# Private keys and certificates
 *.key
 *.pem
 *.ppk
 *.pfx
 *.p12
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+id_ecdsa*
+# Password databases, environment files and anything named after a secret
+*.kdbx
 .env
 .env.*
 secrets*
 *password*
-PLAN.md
-.venv/pyvenv.cfg
-
-# Credential MATERIAL, not the module that prompts for it. The old blanket
-# `*credential*` also matched src/access_control/credentials.py and silently
-# kept a core source module out of the repository entirely.
+# Credential files. Not `*credential*`: that also matches the source module
+# src/access_control/credentials.py.
 credentials.json
 *credentials.y*ml
 *credentials.txt
+# Signing keys and receipt ledgers of the AgentLighthouse integration
+/keys/
+ledger*
 
-# The real estate: hostnames, addresses and logins for live production servers.
-# The committed example file documents the format with placeholder values.
-config/inventory.yaml
-config/inventory_Orig_Copy.yaml
-config/inventory copy.yaml
-
-# Operational records captured from live hosts -- server log excerpts, incident
-# forensics, session evidence. These describe real infrastructure and must not
-# be published. Keep them here; publish nothing from this directory.
-reports/
-BizTalk-Installation/
-scripts/
-
-
-# Local, per-user overrides and the unmasked twins of committed documents.
-# STATUS.local.md carries the real host identifiers that STATUS.md redacts.
+# --- Your own servers --------------------------------------------------------
+# Real hostnames, addresses and logins. Only the example, with placeholder
+# values, is published. Copies and backups are covered too.
+config/inventory*
+!config/inventory.example.yaml
+# Any file kept local on purpose, for example my-change.local.yaml
 *.local.yaml
 *.local.yml
+*.local.json
 *.local.md
-.claude/CLAUDE.md
+# SSH host lists and saved desktop connections name real machines
+known_hosts*
+*.rdp
 
-# Session audit logs. The real location is %LOCALAPPDATA%\access_control\logs,
-# but ignore any stray copies written into the repo.
+# --- What came back from servers ----------------------------------------------
+# Audit trails, library logs, reports and captured output. The tool writes them
+# outside the repository; these rules catch a stray copy.
 logs/
+*.log
+*.log.*
 *.jsonl
+reports/
+evidence/
+*.evtx
+*.dmp
 
-# Python
+# --- Internal documents --------------------------------------------------------
+# Plans, bug tracking, assessments and design notes of the maintainers
+/internal/
+PLAN*.md
+STATUS*.md
+TODO*.md
+NOTES*.md
+BugFix*.md
+*-report.md
+# Work done WITH the tool, kept in a folder of its own outside this repository
+Tasks/
+/scripts/
+
+# --- AI assistant files ---------------------------------------------------------
+# Personal rules, plans and settings. Only the permission policy is published:
+# it is part of the product, and tests compare it with the documentation.
+.claude/*
+!.claude/settings.json
+CLAUDE.md
+CLAUDE.local.md
+
+# --- Python -----------------------------------------------------------------------
+# Environments, caches and build output
 .venv/
 venv/
+*pyvenv.cfg
 __pycache__/
 *.py[cod]
 *.egg-info/
 build/
 dist/
 .pytest_cache/
-.coverage
-htmlcov/
 .mypy_cache/
 .ruff_cache/
-*pyvenv.cfg
+# Test coverage
+.coverage*
+coverage.xml
+htmlcov/
 
-# Editors / OS
+# --- Editors and operating systems ------------------------------------------------
 .vscode/
 .idea/
 *.swp
+*.bak
+*.orig
+*.tmp
+~$*
 Thumbs.db
 desktop.ini
-
-# Ed25519 signing-key material (an embedded governance runtime must never
-# leave key material where git can see it; belt for the data_dir override)
-/keys/
+.DS_Store

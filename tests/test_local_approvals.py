@@ -1,4 +1,4 @@
-"""F-01: an agent's ``--confirm`` does not prove a human approved.
+"""An agent's ``--confirm`` does not prove a human approved.
 
 Standalone, with no external governance plane: a gated request made by an agent
 is held in the session's own approval store until the human types
