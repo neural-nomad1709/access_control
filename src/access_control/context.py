@@ -189,20 +189,24 @@ class LoggingConfig:
             level=level,
         )
 
-    def resolve_directory(self) -> Path:
-        """The directory to write to.
+    def directory(self) -> Path:
+        """Where the audit trail lives, for reading it as well as writing it.
 
         Precedence: ``AC_LOG_DIR`` env override, then the configured path, then
         the per-user default outside the repository.
         """
         override = os.environ.get("AC_LOG_DIR")
         if override:
-            return ensure_dir(Path(override).expanduser())
+            return Path(override).expanduser()
         if self.path is not None:
-            return ensure_dir(self.path)
+            return self.path
         from .paths import log_dir
 
-        return ensure_dir(log_dir())
+        return log_dir()
+
+    def resolve_directory(self) -> Path:
+        """The directory to write to, created if it is missing."""
+        return ensure_dir(self.directory())
 
     def prune(self, directory: Path | None = None) -> list[str]:
         """Delete trails older than ``retention_days``.  Returns what was removed.

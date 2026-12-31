@@ -227,7 +227,7 @@ _RECEIPT_ACTIONS = {
     "LOG_COLLECT": "remote_exec",
     "COMMAND_BLOCKED": "remote_exec",
     "ERROR": "remote_exec",
-    # Emitted by the daemon but absent from audit.ACTIONS (F-12):
+    # Emitted by the daemon but handled apart from the other actions:
     "PREFLIGHT": "remote_exec",
     "COMMAND": "remote_exec",
 }

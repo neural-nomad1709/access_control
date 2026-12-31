@@ -195,7 +195,7 @@ class TestPreflightAuditPhase:
 
 
 class TestRdpLaunchAudit:
-    """F-03: an RDP launch through a live session lands in that session's trail."""
+    """An RDP launch through a live session lands in that session's trail."""
 
     def test_rdp_launched_records_the_canonical_action(self) -> None:
         session = ServableSession()
@@ -282,8 +282,8 @@ class TestProtocol:
     def test_close_returns_the_report_before_tearing_down(self) -> None:
         """Found in live testing: `ac disconnect` got a connection error, not a report.
 
-        Shutting down inside the handler raced the reply. PLAN.md requires the
-        status to reach the operator *before* the session goes away, so the
+        Shutting down inside the handler raced the reply. The
+        status must reach the operator *before* the session goes away, so the
         teardown is deferred until the reply is on the wire.
         """
         session = ServableSession()

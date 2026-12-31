@@ -37,7 +37,7 @@ uv run ac connect win-app01         uv run ac verify win-app01 --expect-hostname
 ```powershell
 uv sync --extra dev
 uv run ac doctor
-uv run pytest              # 516 passed, 3 skipped; entirely offline
+uv run pytest              # 681 passed, 3 skipped; entirely offline
 ```
 
 ### 2.2 The offline loop
@@ -163,8 +163,7 @@ uv run ac campaign run      config\campaigns\qa-health-sweep.yaml --parallel 4
 
 Campaigns handle **no credentials**. They attach to sessions that already exist;
 hosts without one are reported and skipped, never connected to. That is the
-current ceiling on fan-out: a human has to open each session. See
-[production-readiness.md](production-readiness.md) for where that is heading.
+current ceiling on fan-out: a human has to open each session.
 
 ### 3.4 What production use does *not* support
 
@@ -174,6 +173,22 @@ current ceiling on fan-out: a human has to open each session. See
 - **Multi-user approval workflow.** One operator, one session, one approver: the
   person at the `ac connect` prompt.
 - **Idempotency.** Running an operation twice runs it twice.
+
+### 3.5 Which scenarios it suits
+
+| Scenario | Suited? | Conditions |
+|---|---|---|
+| A person working on SSH or Unix hosts through a bastion chain | **Yes** | Apply the [hardening checklist](SECURITY.md#10-production-hardening-checklist) |
+| A person using a desktop through an SSH bastion (`ac rdp`) | **Yes** | Needs only the RDP port open from the bastion |
+| A person using direct WinRM (VPN or same segment) | **Yes** | Understand the [NTLM provider choice](SECURITY.md#35-ntlm-provider-selection) |
+| A person using WinRM through an SSH bastion | **Test it first** | Prove it with `ac probe --deep` and a read-only operation |
+| A person using nested Windows to Windows | **Test it first** | Not yet run against real hardware |
+| An agent investigating, read-only | **Yes** | Open the session with `--agent-id`, and `--ops` limited to read-only operations. See [ACCESS_LEVELS.md](ACCESS_LEVELS.md) |
+| An agent making a change under supervision | **Yes** | A reviewed brief with `expect_hostname`; you approve each gated step with `:approve` |
+| An agent making a change unsupervised | **No** | Gated steps need the operator, by design |
+| Campaigns over more than about 10 hosts | **No** | A person opens each session |
+| Regulated data in scope | **It depends** | Output is not filtered beyond secrets. Decide what may reach a model, and collect narrowly |
+| Evidence that must be tamper-evident | **Not standalone** | Use the [AgentLighthouse ledger](INTEGRATION.md), Teleport or a PAM product |
 
 ---
 
@@ -296,7 +311,7 @@ to read, and there is no record of what was run.
 | **A stale descriptor points at a dead process** | `attach()` removes it automatically on the next command. To force it: delete `<root>/sessions/<host>.json` |
 | **The session idled out mid-task** | Credentials were wiped. Reconnect, `ac verify`, then re-run the failed operation with `--start-at <step>` rather than from the top |
 | **An operation failed partway** | Read the report (`summary_file`), fix the cause, then `ac run <host> <op> --confirm --start-at <failed-step>`. The report names the exact command |
-| **A session is held at a hop (degraded)** | The chain is still authenticated. Diagnose from the prompt in the connect window, then `:retry` — it costs no password |
+| **A session is held at a hop (degraded)** | The chain is still authenticated. Diagnose from the prompt in the connect window, then `:retry` — it costs no password. `ac exec`, `ac upload` and `ac download` are refused meanwhile; `:upload` and `:download` copy to and from the hop |
 | **The workstation was rebuilt** | Clone the repo, `uv sync`, restore keys, `ac doctor`. There is no other state |
 | **The log directory was lost** | Historical trails are gone. Nothing operational breaks; new sessions recreate the directory |
 | **Config was corrupted** | Restore from version control. `ac doctor` validates before you connect to anything |
@@ -333,14 +348,14 @@ The tool does not roll itself back. Two mechanisms exist:
 3. `uv run ac probe <host> --deep` — does it actually answer?
 4. `uv run ac connect <host>` then `ac verify <host> --expect-hostname <NAME>`.
 
-Full walkthrough: [guides/operations-guide.md](guides/operations-guide.md#adding-a-host).
+Full walkthrough: [guides/authoring-guide.md](guides/authoring-guide.md#adding-a-host).
 
 ### 7.3 Adding an operation
 
 Edit `config/operations.yaml`, then `ac preview` and `ac run --dry-run` before
 anything real. Treat the file as code: it is the only thing standing between an
 agent and arbitrary commands. Checklist at the end of
-[guides/operations-guide.md](guides/operations-guide.md#checklist-for-a-new-operation).
+[guides/authoring-guide.md](guides/authoring-guide.md#checklist-for-a-new-operation).
 
 ### 7.4 Retiring a host
 
@@ -413,9 +428,9 @@ the command is sent.
 ### 8.5 Configuration compatibility
 
 Config is loaded with strict validation and reports every problem in one pass, so
-an incompatible file fails at `ac doctor` rather than mid-run. The older
-declaration styles (`routes:` and per-host `path:`) still load; only combining
-them with `via:` is refused.
+an incompatible file fails at `ac doctor` rather than mid-run. Connectivity is
+declared only with `via:`. A file still using the older top-level `routes:` list
+or a per-node `path:` is refused, and the error says how to convert it.
 
 ---
 
@@ -451,7 +466,7 @@ as a warning — worth knowing before starting a twenty-step run.
 | Run a whole job | `ac brief run <brief.yaml> --confirm` |
 | Fan out | `ac campaign run <campaign.yaml>` |
 | Ad hoc | `ac exec <host> -- '<command>'`, `ac logs <host> --path '<glob>'` |
-| Move files | `ac upload` / `ac download` |
+| Move files (a person only; an agent is refused) | `ac upload` / `ac download`, or `:upload` / `:download` in the `ac connect` window |
 | Hand a human a desktop or shell | `ac rdp <node>`, `ac shell <node>`, `ac tunnel <node>` |
 | Reload the catalogue | `ac reload <host>` |
 | What happened | `ac timeline <session-id>`, `ac audit [<session-id>]` |

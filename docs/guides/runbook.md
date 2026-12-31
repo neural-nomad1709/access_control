@@ -45,7 +45,7 @@ with `Ready.` or tells you what is missing. **Nothing here touches the network.*
 
 Edit `config/inventory.yaml`. One block per machine: who it is, and a `via:`
 saying how it is reached and from where. See
-[operations-guide.md](operations-guide.md#declaring-how-to-reach-it) for the full
+[authoring-guide.md](authoring-guide.md#declaring-how-to-reach-it) for the full
 field list.
 
 ## Step 2 — Read the map, before connecting to anything
@@ -90,8 +90,8 @@ corp\svc_deploy@win-app01.corp.example.net [win-target02] >
 
 The prompt always names the machine the next command reaches, and anything you
 type runs there through the same audited channel. `:help` lists its own commands
-(`:status`, `:where`, `:route`, `:retry`, `:timeout <secs>`, `:approve`,
-`:deny`, `:exit`). `cd` is
+(`:status`, `:where`, `:route`, `:retry`, `:timeout <secs>`, `:upload`,
+`:download`, `:approve`, `:deny`, `:exit`). `cd` is
 remembered between commands on POSIX hosts; nothing else is, because each command
 opens its own channel.
 
@@ -120,8 +120,9 @@ expires the credentials are wiped and you reconnect.
 hop that did authenticate — marked `· FALLBACK` in the prompt — so you can
 diagnose from the machine that was supposed to reach the target, then type
 `:retry`. The hops stay authenticated, so a retry costs no password. While it is
-a fallback, operations and `ac exec` are refused, because commands there would
-run on the hop rather than on the target.
+a fallback, operations, `ac exec`, `ac upload` and `ac download` are refused,
+because they would act on the hop rather than on the target. To copy a file to or
+from the hop itself, type `:upload` or `:download` at the prompt.
 
 ## Step 5 — Prove you are on the machine you think
 
@@ -192,7 +193,7 @@ uv run ac brief run      config\briefs\my-brief.yaml --confirm
 Steps 1–2 need no network and no credentials. Do them **before** the window. A
 brief that fails validation at 22:05 costs you the window; the same failure at
 15:00 costs you a minute. Start from `config/briefs/TEMPLATE.yaml` and see
-[instructions-guide.md](instructions-guide.md).
+[authoring-guide.md](authoring-guide.md#part-2--task-briefs-and-campaigns).
 
 **The same job across several hosts** — a campaign, dispatched to sessions that
 already exist:
@@ -216,6 +217,10 @@ uv run ac logs win-target02 --path 'C:\Windows\Temp\*.log' --tail 200
 uv run ac upload win-target02 .\patch.msu 'D:\packages\patch.msu'
 ```
 
+`ac upload` and `ac download` are for you, not for an agent: the session refuses an
+agent's copy. In a session opened with `--agent-id`, copy with `:upload` and
+`:download` in the `ac connect` window.
+
 Note the `--` before an `exec` command. Anything you do more than once belongs in
 `operations.yaml`, where it gets expectations, failure diagnostics and review.
 
@@ -226,6 +231,12 @@ uv run ac rdp JumpServer01      # a hop or a host
 uv run ac shell bastion1          # interactive SSH through the chain
 uv run ac tunnel win-target02       # hold a forward open for any other client
 ```
+
+With no live session, `ac rdp` asks for the SSH bastion logins, then Windows asks
+for the target's password. A host with `automation: ssh` asks for its SSH login too. Check that the Windows prompt names the account from
+`inventory.yaml`. `ac tunnel` to a Windows target over WinRM asks for the bastion
+logins only as well, so an open tunnel does not prove the WinRM login: `ac probe`
+shows whether the port answers, and `ac connect` proves the login.
 
 `ac rdp` is also how you bootstrap a host with WinRM switched off — log in once
 and run `Enable-PSRemoting -Force`.
@@ -301,6 +312,25 @@ conversation.
 
 ---
 
+## "Add-Content: Cannot process command because of one or more missing mandatory parameters: Value"
+
+You typed bare `ac` in PowerShell, with the venv activated. PowerShell ships `ac`
+as a built-in alias for `Add-Content`, and the alias wins over the venv's
+`ac.exe`. Nothing ran against any host.
+
+Call the executable by its full name, or go through uv:
+
+```powershell
+ac.exe status
+uv run ac status
+```
+
+To find a live session from a fresh window, `ac.exe status` lists each host with
+its session id, pid and agent id. Every other command attaches by the **host id**
+from that list, not by the `SES-…` id.
+
+---
+
 ## WinRM is closed on the jump server or target
 
 `ac probe <host>` shows `winrm-http: False` and a `bootstrap-needed` verdict.
@@ -311,6 +341,8 @@ through it. RDP in once, by hand, and turn PowerShell Remoting on:
 ```powershell
 uv run ac rdp JumpServer01
 ```
+
+This needs the bastion logins and an open RDP port. WinRM is not touched.
 
 Then in that desktop session, as an administrator:
 
@@ -366,8 +398,8 @@ Related refusals, all raised when the config is read:
 | Message | Fix |
 | --- | --- |
 | `no chain of edges connects it back to 'local'` | The node is declared but nothing links it to an entry point. Give some node on the chain a `via: {from: local, ...}`. |
-| `has a source '<id>' that is not defined under 'hops:' or 'hosts:'` | A `via.from` (or a `routes:` entry) names a machine that is commented out or misspelled. |
-| `connectivity is declared twice` | The file has both `via:` blocks and a top-level `routes:` list. Keep one — `via:` is preferred. |
+| `has a source '<id>' that is not defined under 'hops:' or 'hosts:'` | A `via.from` names a machine that is commented out or misspelled. |
+| `'routes:' block is no longer supported` / `.path: no longer supported` | The file uses an older spelling. Move each leg onto the machine it reaches as a `via:` block; [CONFIGURATION.md §3.7](../CONFIGURATION.md#37-routes-and-path--refused) has the conversion. |
 | `ambiguous route: N declared paths of equal length` | Two ways in. Remove one edge, or split the target per environment. |
 | `crosses an environment boundary: QA -> PROD` | Environments are separated deliberately. If the traversal is genuinely intended, align the `context.environment` values or declare a dedicated node. |
 | `port: required` | Ports are mandatory on every edge. The message names what the default would have been. |
@@ -399,8 +431,10 @@ usually simpler:
       interactive: {hostname: 198.51.100.11, port: 3389, protocol: rdp}
 ```
 
-A loopback address always implies `preestablished`, because treating `localhost`
-as a real host would connect to your own machine.
+A loopback address implies `preestablished` unless the leg says otherwise,
+because treating `localhost` as a real host would connect to your own machine.
+If the target really is a service on the **bastion's own** `localhost`, write
+`preestablished: false` on that leg and the bastion forwards to it.
 
 ---
 
@@ -539,7 +573,20 @@ retry. Other things to check:
   for. A server with `AuthenticationMethods publickey,password` needs
   `method: key+password`; `password` alone will fail after the key stage.
 - **Is it the right key?** `ac doctor` verifies each `key_file` exists and is
-  readable OpenSSH format.
+  readable OpenSSH format. To see whether the bastion actually accepts the key,
+  test it with plain OpenSSH, outside `ac`:
+
+  ```powershell
+  ! ssh -v -i $env:USERPROFILE\.ssh\id_rsa_operator -p 2222 -o PreferredAuthentications=publickey operator@bastion1.example.net
+  ```
+
+  This offers the key and nothing else, so on a `key+password` bastion it always
+  ends in `Permission denied`. Read the lines before that:
+  - `Server accepts key`, then a line containing `partial success`: the key is
+    enrolled and fine. The bastion wants the password next; look elsewhere.
+  - `Authentications that can continue: publickey` repeating, with no
+    `partial success`: the key was refused. The bastion's owner has to
+    re-enrol it.
 - **Is an OTP being asked for?** A keyboard-interactive challenge is shown to you
   verbatim. If you see the server's own prompt text, answer that, not your
   password.
@@ -551,8 +598,8 @@ retry. Other things to check:
 Not a bug — the fallback doing its job. The bastion chain authenticated, the last
 leg did not, and the session is being held at the hop rather than thrown away.
 
-Operations and `ac exec` are refused there on purpose: they are written against
-the target, and running them on a bastion would be worse than failing.
+Operations, `ac exec`, `ac upload` and `ac download` are refused there on purpose:
+they are meant for the target, and acting on a bastion instead would be worse than failing.
 
 Go to the `ac connect` window (the prompt shows `· FALLBACK`) and diagnose from
 that machine — it is the one that was supposed to reach the target:
@@ -562,6 +609,8 @@ that machine — it is the one that was supposed to reach the target:
 nc -vz 198.51.100.11 5985    # can this hop reach the target at all?
 :retry                    # re-attempt the leg — costs no password
 ```
+
+To put a file on this hop on purpose, type `:upload "C:\temp\check.sh" /tmp/check.sh`.
 
 If the far end needs fixing first, fix it and `:retry` again; the hops below stay
 authenticated for as long as the window is open. `ac connect --no-fallback` turns
@@ -675,8 +724,8 @@ Options, best first:
    `package_share` as a required parameter and assumes it is a local path such as
    `D:\packages`, supplied by the brief. This sidesteps the problem completely
    and is why the design recommends it.
-2. **Copy first, then install** — `upload_file` to the target, then run the
-   installer against the local copy.
+2. **Copy first, then install** — the operator copies the file with `ac upload`,
+   then the installer runs against the local copy.
 3. **CredSSP** — set `auth.transport: credssp` for the host. This delegates your
    credentials to the target, which is exactly the risk it sounds like. Only with
    the security team's agreement.

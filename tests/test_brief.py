@@ -390,7 +390,7 @@ class TestPreflightChecks:
         assert session.commands == []
 
     def test_active_install_counts_every_installer_process(self, make_session) -> None:
-        """F-13: the SessionId filter was always true, so it filtered nothing."""
+        """The SessionId filter was always true, so it filtered nothing."""
         session = make_session("win01", responder=lambda c: ok_result(c, "COUNT=0"))
         check_no_active_install(session)
         assert "SessionId" not in session.commands[0]

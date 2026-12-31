@@ -94,5 +94,9 @@ def powershell_command_line(script: str) -> str:
 
 
 def quote_single(value: str) -> str:
-    """Quote a value for a PowerShell single-quoted string literal."""
-    return "'" + str(value).replace("'", "''") + "'"
+    """Quote a value for a PowerShell single-quoted string literal.
+
+    PowerShell ends such a string at a curly single quote as well as a straight
+    one, so every kind is doubled.
+    """
+    return "'" + re.sub("(['\u2018-\u201b])", r"\1\1", str(value)) + "'"

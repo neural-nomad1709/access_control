@@ -88,7 +88,7 @@ structured results back. It never touches reach or custody directly.
 |---|---|
 | `cli.py` | Typer front end. Every command accepts `--json`. |
 | `daemon.py` | Holds one `Session` in a process; loopback JSON-line protocol; descriptor files. |
-| `operator_shell.py` | The REPL inside the `ac connect` window (`:help`, `:where`, `:retry`). |
+| `operator_shell.py` | The REPL inside the `ac connect` window (`:help`, `:where`, `:retry`, `:upload`). |
 | `session.py` | One authenticated path: hops → tunnels → channels. Owns teardown and credential wiping. |
 | `engine.py` | Renders a step, applies policy, runs it, judges the result, collects diagnostics, writes the report. |
 | `safety.py` | Command classification: `BLOCKED` / `CONFIRM` / `ALLOWED`. |
@@ -133,8 +133,9 @@ Nothing in `transport` imports `engine`; `routegraph` imports only `context` and
 | A task brief (`config/briefs/*.yaml`) | *What should happen on this host, this time?* | Per change / ticket | **No** |
 | A campaign (`config/campaigns/*.yaml`) | *Which hosts run which brief in this fan-out?* | Per sweep | **No** |
 
-All four are plain YAML, hold no credentials, and are meant to be committed and
-shared. Every password is typed at connect time. Full field reference:
+All four are plain YAML and hold no credentials. Keep them in a **private**
+repository: `inventory.yaml` names your real servers and logins, which is why this
+repository ignores it. Every password is typed at connect time. Full field reference:
 [CONFIGURATION.md](CONFIGURATION.md).
 
 ---
@@ -165,17 +166,16 @@ ERROR: No route defined between requested target and available bastion.
 Routes are never discovered; a direct connection will not be attempted.
 ```
 
-### Declaration styles
+### Declaring connectivity
 
-| Style | Shape | Status |
-|---|---|---|
-| `via:` on each node | The leg lives inside the block of the machine it reaches | **Preferred** |
-| Top-level `routes:` list | `{source, target, hostname, port, protocol}` edges | Accepted |
-| Per-host `path: [bastion1, jump1]` | Uses each node's own `hostname`/`port` | Accepted, simplest linear case |
+`via:` on each node is the only declaration style: the leg lives inside the block
+of the machine it reaches, so there is one place to edit. Each `via:` block
+compiles to one edge of the graph that resolution walks.
 
-All three compile to the same edge set and one resolution engine. Combining
-`via:` with a top-level `routes:` block in one file is **refused at load time** —
-connectivity declared in two places is exactly the drift `via:` exists to prevent.
+The older top-level `routes:` list and per-node `path:` shorthand are **refused at
+load time**, with a message saying how to convert them. A `path:` used to be
+silently ignored when `via:` was also present; refusing it removes that second,
+dead source of truth.
 
 ### Rules enforced during resolution
 
@@ -188,7 +188,7 @@ connectivity declared in two places is exactly the drift `via:` exists to preven
 | An intermediate hop must be automatable | An interactive-only jump server cannot launch the next leg |
 | At most one Windows jump server | Nesting `Invoke-Command` deeper means passing a credential through an intermediate script |
 | SSH may not follow WinRM in a chain | Chaining back to SSH from a Windows jump is unsupported |
-| An empty `path:` needs `vars.allow_direct: true` | A direct connection bypasses every bastion, so it must be said out loud |
+| A direct connection is `via: {from: local, …}` on the target | It bypasses every bastion, so it must be declared like any other leg |
 
 Every one of these is raised when the config is **read**, not when you connect.
 `config.load_inventory` resolves every host at load time for this reason.
@@ -365,9 +365,12 @@ Plus two structural constraints that behave like authorization:
   (`operations.yaml`, briefs, campaigns), reviewed and version-controlled. A
   compromised host cannot supply work to a privileged, credentialed session.
 - **A degraded session authorizes nothing.** If the target leg failed and the
-  session is held at a hop, `Session.operations()` returns an empty list and
-  `Session.exec` refuses unless the caller explicitly says it knows it is on the
-  hop (only the operator's own prompt does).
+  session is held at a hop, `Session.operations()` returns an empty list, and
+  `Session.exec`, `upload` and `fetch` refuse unless the caller explicitly says it
+  knows it is on the hop (only the operator's own prompt does).
+- **An agent never copies files.** The daemon refuses `upload` and `download` when
+  the caller or the session is an agent's, whatever the state of the session.
+  See [SECURITY.md](SECURITY.md#4-authorization-model).
 
 ### 8.1 Agent-attached sessions and the Gatekeeper seam
 
@@ -397,18 +400,17 @@ The `Gatekeeper` protocol has four methods: `authorize`, `request_approval`,
 | `LighthouseGatekeeper` (`access-control[lighthouse]` extra) | Embeds AgentLighthouse: default-deny tool policy per SPIFFE identity, held approvals, output scanning with taint, and an Ed25519-signed, hash-chained receipt ledger verifiable offline with `al-verify` |
 
 The MCP surface (`ac mcp`) applies the same rule from the other side: it drops
-any `confirmed` argument, and it does not expose tunnels, session lifecycle or
-credentials at all.
+any `confirmed` argument, declares every run as an agent's (`agent_caller`),
+and does not expose tunnels, session lifecycle or credentials at all.
 
 Two limits, stated plainly. The CLI does not construct a `LighthouseGatekeeper`
 today, so `ac connect` always runs with `LocalGatekeeper`; the embedded plane is
 reachable only by passing `gatekeeper=` to `daemon.build_session` from code. And
-on a session opened from a plain terminal with no agent id, the only thing that
-marks a request as an agent's is the client's own `agent_caller` declaration,
-which it derives from its environment. That stops an agent that approves its own
+on a session opened from a plain terminal with no agent id, an `ac` CLI command
+is marked as an agent's only by its own `agent_caller` declaration, which it
+derives from its environment (`ac mcp` always declares it). That stops an agent that approves its own
 work by habit. It does not stop one that deliberately strips its environment, so
-a session meant for an agent should be opened with `--agent-id`. Both are
-addressed in §19.
+a session meant for an agent should be opened with `--agent-id`.
 
 A prompt can resolve approvals only when it is a human's. If `ac connect` itself
 was started inside an agent harness (`Session.agent_held_prompt`), `:approve` is
@@ -441,13 +443,19 @@ which is where the useful diagnosis lives — and `:retry` re-attempts the final
 leg at no credential cost. While degraded:
 
 - catalogue operations are not offered at all,
-- `ac exec` and `run_operation` are refused,
+- `ac exec`, `run_operation`, `ac upload` and `ac download` are refused,
 - the prompt is visibly marked `[node · FALLBACK]`,
 - `session.degraded` and `session.recovered` audit events bracket the period.
 
 `EphemeralSession` (used by `ac rdp` / `ac tunnel` / `ac shell` when no session
 is live) deliberately disables fallback: a one-shot command that silently ran
 somewhere other than where it was aimed would be a lie.
+
+To a target that is not SSH, `ac rdp` and `ac tunnel` open it `tunnel_only`:
+stage 1 of §6.1 runs, stage 2 does not. The session holds at the last SSH hop,
+carries the forward, and refuses every command. The target is never contacted, so
+its WinRM may be off and its password is not asked for. Nothing failed, so there
+is no `session.degraded` event; `SESSION_START` carries `tunnel_only: true`.
 
 **Idle timeout** defaults to 1800 s (`--idle-timeout 0` disables). A watchdog
 thread polls every 15 s and closes the session, wiping credentials, on expiry.
@@ -543,7 +551,7 @@ Boundary properties worth stating explicitly:
 | `known_hosts` | local file | `~/.ssh/known_hosts`, or `AC_KNOWN_HOSTS` |
 | SIEM / log collection | outbound, pull | JSONL under `logging.path`; canonical `timestamp`/`agentId`/`sessionId`/`action` fields need no transform |
 | Claude / any agent | local | `Bash(uv run ac …)` with `--json`, or the MCP stdio server `ac mcp <host>` attached to a live session |
-| AgentLighthouse (optional) | local | Embedded through the `Gatekeeper` seam, or in front of `ac mcp` as an MCP proxy (`al mcp proxy -- uv run ac mcp <host>`). See [integration/](integration/) |
+| AgentLighthouse (optional) | local | Embedded through the `Gatekeeper` seam, or in front of `ac mcp` as an MCP proxy (`al mcp proxy -- uv run ac mcp <host>`). See [INTEGRATION.md](INTEGRATION.md) |
 | Change management | manual | `brief.change_ref` recorded in the trail and every report |
 
 There are **no** inbound network integrations, no database, no message queue, no
@@ -631,7 +639,7 @@ There is nothing to deploy on servers. A deployment is:
 ```
 operator workstation (Windows 11 / macOS / Linux)
   ├─ Python 3.12+ and uv
-  ├─ this repository (config/ committed and shared)
+  ├─ this repository (your config/ kept private)
   ├─ ~/.ssh/  private keys + known_hosts        (per user, never in the repo)
   └─ %LOCALAPPDATA%\access_control\
        ├─ logs/       audit trails, summaries, transport.log, errors.log
@@ -640,7 +648,7 @@ operator workstation (Windows 11 / macOS / Linux)
 
 Scaling is per-operator, not per-server: two people running the tool are two
 independent clients with their own credentials and their own trails. There is no
-shared state between them beyond the committed YAML.
+shared state between them beyond the YAML they share.
 
 See [INSTALLATION.md](INSTALLATION.md) and
 [OPERATIONS.md](OPERATIONS.md#3-running-in-production).
@@ -664,88 +672,4 @@ See [INSTALLATION.md](INSTALLATION.md) and
 8. **The audit trail is not tamper-evident.**
 
 Each of these is expanded, with the alternative that solves it, in
-[guides/features.md](guides/features.md#honest-limitations) and
-[production-readiness.md](production-readiness.md).
-
----
-
-## 18. What this architecture does well
-
-The design review of 2026-11-09 compared this tool with the products that let
-AI agents act on infrastructure. The market findings below come from vendor
-pages and trade press and were not independently verified; the statements about
-this codebase were checked against the source.
-
-### 18.1 Strengths that other tools were not found to have
-
-| Strength | Why it matters | Where |
-|---|---|---|
-| **Nothing is installed in the estate** | The tool rides the bastions and accounts that already exist. Every agent-access product reviewed needs a gateway, worker or agent inside the network. This suits estates the operator does not own (consultants, MSPs, vendor support) and estates where nothing new may be deployed | §16 |
-| **SSH bastion → Windows jump → WinRM in one chain** | Real output streams and exit codes from Windows hosts behind an SSH bastion, including a nested `Invoke-Command` leg. No comparable multi-hop WinRM path was found elsewhere | §5 |
-| **A reviewed catalogue is the allow-list** | An agent runs named, parameterised operations that were reviewed like code and bound to specific hosts. It needs no server platform behind it | §6.2, §8 |
-| **Environment is a hard boundary** | A route may not cross from QA into PROD, and this is checked when the config is read. It answers the "agent working in staging damaged production" class of incident | §4 |
-| **Wrong-host identity check** | A port forward carries no identity, so a stale tunnel yields a session that works perfectly against the wrong server. Preflight asks the machine its own name before anything else runs | `preflight.py` |
-| **Failure diagnosis is part of the contract** | A failed step returns the exit code, the nominated logs, a human-written hint and the exact resume command. This is what makes "read the logs and fix it" tractable for an agent | §6.2 |
-
-### 18.2 Strengths that are sound but not unique
-
-These are done well here, and several other products also offer them. They are
-expected by any buyer and are not reasons to choose this tool over another.
-
-| Strength | Note |
-|---|---|
-| The agent never sees a credential | Per-hop prompting, memory only, wiped on disconnect, redacted at the type level (§7) |
-| The target never instructs the agent | Instructions come only from reviewed YAML in the repository (§8) |
-| A degraded session authorizes nothing | Held at a hop, it withdraws every operation (§9) |
-| The engine never remediates | It observes and reports; the agent or operator decides (§6.2) |
-| An agent cannot approve its own work | Gated work waits for the operator's `:approve`, bound to the exact rendered commands; one approval, one run, timeout is a denial (§8.1) |
-| Signed, offline-verifiable receipts | Through the optional AgentLighthouse seam (§8.1) |
-| Honest tests | A real in-process SSH server with real forwarding and partial authentication, not mocks |
-
-### 18.3 Where the architecture is weakest
-
-Recorded here so that §18 is not read as a claim of completeness. Detail and
-severity are in [production-readiness.md](production-readiness.md).
-
-1. **Ad-hoc commands are default-allow in an unrestricted session.** Without
-   `--ops`, `run_command` runs anything the pattern list in `safety.py` does not
-   match. A `--ops` session refuses it unless `--allow-exec`.
-2. **Agent detection without `--agent-id` relies on the client** declaring
-   itself from its environment (§8.1).
-3. **The embedded AgentLighthouse plane is not wired into the CLI** (§8.1).
-4. **Controls are client-side.** The daemon runs as the same OS user as the
-   agent, so the session socket is a convenience boundary (§11).
-5. **Agent identity is a string the caller chooses.** Nothing attests to it.
-6. **Integration is Claude-centric.** Other agents have no documented path in.
-
----
-
-## 19. Product direction
-
-> The direction proposed in the design review of 2026-11-09, still open for
-> decision, so that later changes can be judged against it. The "Today" column
-> is current as of v0.2.1; part of the governance row has shipped.
-
-**Positioning.** Governed operations for agents on estates you cannot install
-into. The tool is the remote-action counterpart of a local sandbox: any agent
-harness (Claude Code, Codex, Gemini CLI, Cursor, an SDK-built agent) plugs into
-it, and it is not itself a harness.
-
-| Layer (§1.1) | Today | Planned change | Closes |
-|---|---|---|---|
-| Credential custody | Daemon runs as the operator's own user | Run the daemon under a separate OS identity so the agent cannot read the session descriptor or the daemon's memory | §18.3 item 4 |
-| Execution | Ad-hoc commands are default-allow behind a pattern list in an unrestricted session; a `--ops` session refuses them unless `--allow-exec` | Catalogue operations become the default door. Ad-hoc commands become default-deny: read-only commands recognised by argument grammar run, everything else is held for approval | §18.3 item 1 |
-| Governance | **Shipped in v0.2.1:** a built-in approval in the operator's window (`LocalGatekeeper`, `:approve`); requests from a client inside an agent harness are treated as an agent's. Still to do: treat every session reached over the socket or MCP as agent-driven, and let `ac connect` attach the AgentLighthouse plane | The remaining two | §18.3 items 2, 3 |
-| Agent surface | CLI with `--json`; MCP over stdio | MCP over stdio and HTTP, plus setup guides for agents other than Claude | §18.3 item 6 |
-| Evidence | JSONL trail; signed receipts via the seam | Add OpenTelemetry spans; keep both existing records | — |
-
-**Deliberately out of scope:** an agent loop, an MCP gateway, a credential
-vault, a local sandbox and an identity provider. Mature projects exist for each,
-and the tool should sit behind or beside them.
-
-**The risk in this direction.** Keeping a present human and installing nothing
-caps the tool at one operator per workstation. Adding a central server would
-remove that cap and also remove the property in §18.1 that no competitor has.
-That trade is to be decided deliberately, as
-[production-readiness.md](production-readiness.md) already says of a credential
-broker.
+[guides/features.md](guides/features.md#honest-limitations).

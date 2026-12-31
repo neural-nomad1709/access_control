@@ -161,8 +161,11 @@ class LocalTunnel:
     @staticmethod
     def _pump(client: socket.socket, channel) -> None:
         """Shuttle bytes between the local socket and the SSH channel."""
-        client.setblocking(False)
-        channel.setblocking(False)
+        # Both ends block: sendall() on a non-blocking socket raises as soon as a
+        # buffer fills, which drops the connection whenever one side reads more
+        # slowly than the other sends. select() already keeps recv() from waiting.
+        client.setblocking(True)
+        channel.setblocking(True)
         while True:
             readable, _, _ = select.select([client, channel], [], [], 1.0)
             if client in readable:

@@ -1,4 +1,4 @@
-"""F-11: a brief's ``rules.max_duration_minutes`` is a ceiling, not a note.
+"""A brief's ``rules.max_duration_minutes`` is a ceiling, not a note.
 
 ``ac brief run`` starts no further operation once the ceiling has passed. It
 cannot interrupt an operation already running (step timeouts bound those), so

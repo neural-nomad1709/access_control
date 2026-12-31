@@ -198,7 +198,7 @@ class TestP2UngovernedFallback:
 
 
 class TestP2AdHocCommands:
-    """The escape hatch must not re-open R-01: a governed agent's gated
+    """The escape hatch must not let an agent approve itself: a governed agent's gated
     ad-hoc command goes through the same out-of-band approval, --confirm or
     not. Humans and ungoverned installs keep today's behaviour."""
 

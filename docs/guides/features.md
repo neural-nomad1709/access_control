@@ -179,7 +179,9 @@ Reported per bastion as `tcp forwarding: yes|NO`.
 
 `preestablished: true` (implied by a loopback address) means a forward already
 exists — mRemoteNG's SSH-tunnel entry, or your own `ssh -L`. The tool dials it
-instead of building a second one on top.
+instead of building a second one on top. For a service bound to the source
+node's own `localhost` instead, write `preestablished: false` on the leg; an
+explicit value always wins over the loopback guess.
 
 ```yaml
 automation: {hostname: localhost, port: 45985, protocol: winrm, preestablished: true}
@@ -191,12 +193,12 @@ tool does not expose. The cost: the forward's lifetime becomes your problem.
 ### `ac tunnel` — the forward on its own
 
 ```powershell
-uv run ac tunnel JumpServer01
+uv run ac tunnel JumpServer01 --remote-port 3389
 # 127.0.0.1:53001  ->  198.51.100.11:3389  (JumpServer01)
 ```
 
 Same mechanism, exposed for any client: mRemoteNG, `mstsc`, a database tool, a
-browser.
+browser. Without `--remote-port` it forwards to the node's automation port.
 
 ### Compared to the market
 
@@ -559,7 +561,7 @@ campaign:
 targets:
   - host: win-target01-dev
     brief: config/briefs/qa-health.yaml
-  - host: win-target02-dev          # the same brief, retargeted
+  - host: win-target02-dev       # the same brief, retargeted
     brief: config/briefs/qa-health.yaml
 ```
 
@@ -682,10 +684,8 @@ sufficiently creative command will evade any regex. It exists to stop an agent
 from turning a plausible-looking mistake into an outage — which is a real and
 common failure mode, and worth a real defence.
 
-Two live bugs found here are instructive about the limits: `rm` was ungated on
-Unix while `Remove-Item` was gated on Windows, and `\b/x\b` never matched
-` /x ` because the word boundary fails after a space. Pattern lists need testing
-like any other code; there are regression tests for both.
+Pattern lists need testing like any other code. If you add a rule, cover the same
+action on every platform (`rm` as well as `Remove-Item`), and add a test for it.
 
 ### Compared to the market
 
@@ -861,8 +861,9 @@ appuser@192.0.2.29 [bastion1] $
 operator@bastion-staging.example.net [bastion-staging · FALLBACK] $
 ```
 
-`:help`, `:status`, `:where`, `:route`, `:retry`, `:timeout <secs>`, `:approve`,
-`:deny`, `:exit`.
+`:help`, `:status`, `:where`, `:route`, `:retry`, `:timeout <secs>`,
+`:upload <local> <remote>`, `:download <remote> <local>`, `:approve`, `:deny`,
+`:exit`.
 Anything else runs on that machine through the same audited channel with the same
 deny-list — `CONFIRM` is satisfied because a human typed it, but `BLOCKED` still
 holds. `cd` is remembered between commands on POSIX hosts; nothing else is,
@@ -892,14 +893,18 @@ fallback -- held at bastion-staging
 ```
 
 While degraded the tool is loud and restrictive about it: the prompt is marked
-`· FALLBACK`, **every catalogue operation is withdrawn**, and `ac exec` is
-refused — because an agent that believes it is on the application server and is
+`· FALLBACK`, **every catalogue operation is withdrawn**, and `ac exec`,
+`ac upload` and `ac download` are refused — because an agent that believes it is on the application server and is
 actually on the bastion is exactly the failure this whole tool exists to prevent.
 `session.degraded` and `session.recovered` bracket the period in the audit trail.
+`:upload` and `:download` still work at the prompt, on the machine it names, and the
+trail records that machine.
 
 `--no-fallback` disables it, and a one-shot `EphemeralSession` (used by `ac rdp`
 / `ac shell` / `ac tunnel`) never falls back at all: a command that silently ran
-somewhere other than where it was aimed would be a lie.
+somewhere other than where it was aimed would be a lie. To a target that is not
+SSH, `ac rdp` and `ac tunnel` stop at the last SSH hop on purpose: they carry a
+forward and refuse every command.
 
 ### Compared to the market
 
@@ -923,8 +928,14 @@ declares for that hop; when that address is a forward you already started
 (`preestablished: true`), `ac rdp` and `ac shell` use it as it is and
 authenticate nothing. Every RDP launch is recorded as `RDP_LAUNCH`.
 
-**Credentials default to *not* being staged** — `mstsc` prompts, which is exactly
-the manual-entry model. Staging via `cmdkey` is opt-in, because it puts the
+With no live session, `ac rdp` asks for the SSH bastion logins only. The Windows
+target is not logged in to, so it works while WinRM is off or blocked. A host with
+`automation: ssh` is the exception: it is logged in to, and the forward starts there.
+The same goes for `ac tunnel` to any target that is not SSH.
+
+**Credentials default to *not* being staged** — `mstsc` is given the account name
+from the inventory, domain included, and prompts for its password, which is
+exactly the manual-entry model. Staging via `cmdkey` is opt-in, because it puts the
 password on a command line for a few milliseconds, and the stored credential is
 always removed afterwards including on interruption.
 
@@ -950,7 +961,7 @@ terminal text to scrape. One entry point, one permission surface
 
 The workflow rules an agent must follow — preview before approval, relay the
 summary, never ask for a password in chat — live in
-[instructions-guide.md](instructions-guide.md).
+[authoring-guide.md](authoring-guide.md#part-2--task-briefs-and-campaigns).
 
 ---
 
@@ -1056,11 +1067,11 @@ Known, and none of them hidden elsewhere in the docs.
     `--allow-exec` is also given.
 12. **Small ecosystem.** The operations are the ones you write.
 13. **The nested Windows-to-Windows leg is unproven against real hardware.**
-    Direct WinRM (`via: {from: local}`) has been verified end to end against a
-    live Windows Server 2022 host, and the SSH path against production AIX
-    through a real bastion chain. The bastion → Windows jump → Windows target
-    shape is implemented and unit-tested but has not run against live hardware.
-    See [production-readiness.md](../production-readiness.md).
+    Direct WinRM (`via: {from: local}`) has been run end to end against Windows
+    Server 2022, the SSH path against AIX through a real bastion chain, and
+    `ac rdp` through an SSH bastion. The bastion → Windows jump → Windows target
+    shape is implemented and unit-tested but has not run against real hardware.
+    Prove it with `ac probe --deep` and a read-only operation first.
 14. **Campaign fan-out is bounded by human-opened sessions.** No credential
     broker, so hosts without a live session are skipped.
 
@@ -1075,7 +1086,7 @@ Known, and none of them hidden elsewhere in the docs.
 | [CONFIGURATION.md](../CONFIGURATION.md) | Every setting and environment variable |
 | [OPERATIONS.md](../OPERATIONS.md) | Running it in dev and production, monitoring, upgrades |
 | [implementation/](../implementation/README.md) | Module contracts, CLI reference, audit events, wire protocol |
-| [instructions-guide.md](instructions-guide.md) | The task brief format and the rules for instructing the agent |
-| [operations-guide.md](operations-guide.md) | Adding a host or an operation |
+| [authoring-guide.md](authoring-guide.md#part-2--task-briefs-and-campaigns) | The task brief format and the rules for instructing the agent |
+| [authoring-guide.md](authoring-guide.md#part-1--hosts-and-operations) | Adding a host or an operation |
 | [testing.md](testing.md) | Test strategy, the two end-to-end loops |
 | [runbook.md](runbook.md) | Running it step by step, then troubleshooting by symptom |

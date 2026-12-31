@@ -53,8 +53,7 @@ permitted on that host. Columns: id, what it applies to, parameters (a trailing
 ### `ac routes [<host>] [--json]`
 
 Without an argument: every declared edge (source, target, automation endpoint,
-interactive endpoint, domain), whether connectivity came from `routes:`/`via:` or
-the `path:` shorthand, and the entry points reachable from `local`.
+interactive endpoint, domain) and the entry points reachable from `local`.
 
 With a host: resolves that one route and prints it verbosely with per-hop
 addresses, protocols, pre-established markers and network context, plus the
@@ -102,7 +101,8 @@ an interactive terminal.
 **Fallback behaviour:** if the bastion chain stands up but the target leg fails,
 the session is *held at the last authenticated hop* rather than thrown away — the
 passwords are already typed, and the hop is the machine that was supposed to
-reach the target. While degraded, catalogue operations and `ac exec` are refused;
+reach the target. While degraded, catalogue operations, `ac exec`, `ac upload` and
+`ac download` are refused;
 `:retry` at the prompt re-attempts the final leg at no credential cost.
 
 Exit `130` on Ctrl-C during connect.
@@ -124,10 +124,19 @@ operator@bastion-staging.example.net [bastion-staging · FALLBACK] $
 | `:route` | The full hop chain verbatim from the inventory |
 | `:retry` | Re-attempt the target leg (only meaningful when degraded) |
 | `:timeout <secs>` | Per-command timeout (default 300) |
+| `:upload <local> <remote>` | Copy a file to the machine named in the prompt, a hop included |
+| `:download <remote> <local>` | Copy a file from it |
 | `:approve` | List the approvals an agent is waiting on, with the exact commands each would run |
 | `:approve <id>` | Approve one. It authorizes one run of exactly those commands |
 | `:deny <id>` | Refuse one |
 | `:exit`, `:quit` | Close the session and wipe credentials |
+
+**Copying files.** Put quotes round a path that contains spaces; a backslash is an
+ordinary character, so Windows paths go in as they are. On a POSIX machine a
+relative remote path starts from the folder `cd` took you to. Ctrl-C stops the copy
+and keeps the session; a partial file may remain. Neither command works in a window
+that was itself started inside an agent harness. A target behind a Windows jump
+server refuses copies, as with `ac upload`.
 
 **Approving an agent's gated work.** When an agent asks for a gated operation or
 a `CONFIRM`-class command, nothing runs. The request is held, this window prints
@@ -260,9 +269,17 @@ Copies a local file to the host. SFTP on SSH channels, WinRM `copy` on Windows
 (slow — WinRM base64-encodes the payload; prefer a server-local share). **Not
 supported through a Windows jump server** on a nested route.
 
+For a person only. A request from an agent is refused and recorded as `BLOCKED`,
+whether the agent is recognised by its environment or by the session's `--agent-id`;
+in a session opened for an agent, copy with `:upload` at the prompt.
+
+Refused while the session is held at a hop, because the file would land on the hop.
+To put it there on purpose, use `:upload`.
+
 ### `ac download <host> <remote> <local>`
 
-The reverse. Same nested-route limitation.
+The reverse, with the same limitation and the same refusals. The prompt's command is
+`:download`.
 
 ---
 
@@ -289,7 +306,9 @@ Exits `2` on failure (and with `--json` emits `{"ok": false, "error": …}`).
 
 Executes a brief against a live session for its host: preflight, then each
 operation in order honouring `on_failure` (`stop` / `continue` / `rollback`),
-then the success-criteria checklist.
+then the brief's `postcheck:` (skipped if an operation already failed), then the
+success-criteria checklist. A failing postcheck fails the brief: the change ran
+but did not verify.
 
 | Flag | Effect |
 |---|---|
@@ -333,7 +352,16 @@ Forwards the node's RDP port through the chain and launches `mstsc`. Works for a
 hop or a host. Refused if the node is not configured for RDP.
 
 If a session is live it borrows that session's tunnel and pre-fills the username
-from it; otherwise it opens a temporary session just to carry the forward.
+from it; otherwise it opens a temporary session just to carry the forward. That
+session authenticates the SSH hops before the node and stops there. The node is
+not logged in to, so its WinRM may be off, and Windows asks for its password
+itself. The exception is a node with `automation: ssh`: it is logged in to over SSH
+and the forward starts there, since its bastion may reach nothing but that port. A
+route with no SSH hop (`via: {from: local}`) is refused.
+
+The forward always starts at an SSH machine. When that is not where the address was
+declared from (a node behind a Windows jump server, or one with `automation: ssh`),
+the command prints a line saying where it starts.
 
 The destination is the address the route declares for RDP (the leg's
 `interactive:` endpoint), not the node's own `hostname:`. If that endpoint is
@@ -348,6 +376,9 @@ trail of its own when there is no session.
 `mstsc` prompt. **Off by default** — letting Windows prompt keeps the password out
 of any process list. The staged credential and the generated `.rdp` file are
 always removed afterwards, including on interruption.
+
+Either way the `.rdp` file names the account from the inventory, `domain:`
+included, and never a password.
 
 Also the bootstrap path for a host with WinRM disabled: log in once and run
 `Enable-PSRemoting -Force`.
@@ -371,7 +402,13 @@ exact `mstsc` / `ssh` commands to use it. Ctrl-C closes it.
 
 `--port 0` (default) picks a free port; a requested port that is unavailable is
 an error, never a silent substitute. `--remote-port` overrides the node's
-declared port.
+declared port, which is the automation one when both are declared: for a desktop on
+a WinRM node pass `--remote-port 3389`.
+
+With no live session, an SSH target is logged in to and the forward starts there.
+For any other target only the SSH hops before it are authenticated, so an open
+tunnel does not prove its WinRM login. `ac probe` shows whether the port answers;
+`ac connect` proves the login.
 
 Refused for a node declared `preestablished: true` — there is nothing for this
 command to build.
@@ -393,7 +430,7 @@ self-approve a gated operation through it. Details:
 [session-protocol.md](session-protocol.md#the-mcp-face).
 
 It is designed to run behind AgentLighthouse's MCP proxy, which is part of the
-integrated mode: [../integration/mcp-proxy-config.md](../integration/mcp-proxy-config.md).
+integrated mode: [INTEGRATION.md](../INTEGRATION.md#6-an-agent-behind-the-mcp-proxy).
 
 ---
 
@@ -426,7 +463,7 @@ duration. The fastest first look after a failure.
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | An `AccessControlError`, a failed `doctor`, or an unexpected exception (traceback appended to `<log dir>/errors.log`) |
+| `1` | An `AccessControlError`, a failed `doctor`, or an unexpected exception (traceback appended to `<log dir>/errors.log`). Also a reader that stopped early (`ac ops \| Select-Object -First 3`): `ac` stops quietly and logs nothing |
 | `2` | The work itself failed: a failed operation, brief, campaign, or preflight/verify |
 | `130` | Cancelled with Ctrl-C |
 
@@ -441,6 +478,6 @@ full table. The ones that change CLI behaviour most often:
 |---|---|
 | `AC_AGENT_ID` | Pins the agent id on every audit record |
 | `AC_CONFIG_DIR` | Where `inventory.yaml` / `operations.yaml` are read from |
-| `AC_LOG_DIR` | Overrides the audit log directory |
+| `AC_LOG_DIR` | Overrides the audit log directory, for sessions and for `ac audit` / `ac timeline` |
 | `AC_PROMPTER` | `terminal` \| `windows` \| `none` |
 | `AC_HOST_KEY_POLICY` | `accept-new` (default) or `strict` |

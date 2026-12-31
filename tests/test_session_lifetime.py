@@ -1,4 +1,4 @@
-"""F-04: an absolute session lifetime, alongside the idle timeout.
+"""An absolute session lifetime, alongside the idle timeout.
 
 The idle timer resets on every command, so a session driven continuously (a
 long campaign, or an agent that never pauses) holds a credentialed multi-hop
@@ -63,7 +63,7 @@ class TestLifetimeExpiry:
     def test_a_target_retry_does_not_refresh_the_lifetime_clock(self, session) -> None:
         """The ceiling is measured from first connect and never refreshed. A
         flaky far end that gets :retry'd repeatedly must not reset it, or the
-        continuously-driven session F-04 bounds stays open forever."""
+        continuously-driven session stays open forever."""
         session.max_lifetime_s = 3600
         established = time.time() - 7200  # first came up 2h ago
         _mark_connected(session, connected_at=time.time(),  # a retry just now
